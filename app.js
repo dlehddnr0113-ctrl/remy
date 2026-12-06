@@ -1,6 +1,7 @@
 /* 레미(Remy) 앱 (안드로이드 설치형 웹앱) - 구글 캘린더·할 일 직접 연동 */
 (() => {
 const P = window.IJParse;
+const VERSION = "2026.12.06-2";
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const pad = n => String(n).padStart(2, "0");
@@ -356,6 +357,7 @@ $("gear").onclick = () => {
     <p>구글 연결: ${tok && tok.exp > Date.now() ? "연결됨" : "로그인 필요"}</p>
     <label class="f"><span>웹 클라이언트 ID</span><input type="text" id="cidE" value="${esc(clientId)}" autocomplete="off"></label>
     <div class="row"><button class="btn" id="cidS">ID 저장</button><button class="btn dng" id="logout">로그아웃</button></div>
+    <p style="font-size:14px;color:var(--sub)">레미 앱 버전 ${VERSION}</p>
     <p style="font-size:14px;color:var(--sub)">일정·할 일은 구글 계정에만 저장되고, 이 앱은 폰 안에 로그인 정보만 잠깐 보관해요. 사진 글자 인식은 폰 안에서 처리해요.</p>
     <div class="row"><button class="btn grow" id="closeS">닫기</button></div>`);
   $("closeS").onclick = closeSheet;
