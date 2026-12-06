@@ -38,7 +38,7 @@ function gis() {
       callback: r => {
         const p = pending; pending = null;
         if (r.error) { p && p.no(new Error(r.error_description || r.error)); return; }
-        tok = { t: r.access_token, exp: Date.now() + (r.expires_in - 120) * 1000 };
+        tok = { t: r.access_token, exp: Date.now() + (r.expires_in - 120) * 1000, sc: r.scope || "" };
         store.set("tok", tok); store.set("signed", true);
         p && p.ok(tok.t);
       },
@@ -320,7 +320,7 @@ let tasksSig = "";
 async function loadTasks(quiet) {
   try {
     const r = await guarded(() => api("GET", `${TASKS}?showCompleted=true&showHidden=false&maxResults=100`));
-    tasks = (r.items || []).filter(t => t.title);
+    tasks = (r.items || []).filter(t => t.title && t.status !== "completed");
     tasks.sort((a, b) => (a.status === "completed") - (b.status === "completed") || (a.due || "9").localeCompare(b.due || "9"));
     const sigNow = JSON.stringify(tasks.map(t => [t.id, t.title, t.status, t.due, t.notes]));
     if (sigNow === tasksSig && $("tasks").children.length) return;   // 바뀐 게 없으면 다시 그리지 않음 (깜빡임 방지)
@@ -349,11 +349,10 @@ $("newTask").addEventListener("keydown", e => { if (e.key === "Enter") $("addTas
 $("tasks").onclick = async e => {
   const tg = e.target.dataset.tg, rm = e.target.dataset.rmt;
   try {
-    if (tg) { await guarded(() => api("PATCH", `${TASKS}/${encodeURIComponent(tg)}`, e.target.checked ? { status: "completed" } : { status: "needsAction", completed: null })); loadTasks(); }
+    if (tg) { const t = tasks.find(x => x.id === tg); e.target.checked = false; if (t) procSheet(t); return; }
     if (rm) { await guarded(() => api("DELETE", `${TASKS}/${encodeURIComponent(rm)}`)); loadTasks(); }
   } catch (err) { toast(err.message, true); loadTasks(); }
 };
-$("clearDone").onclick = async () => { try { await guarded(() => api("POST", "https://tasks.googleapis.com/tasks/v1/lists/@default/clear")); loadTasks(); } catch (e) { toast(e.message, true); } };
 
 /* ───────── 설정 ───────── */
 $("gear").onclick = () => {
@@ -406,23 +405,23 @@ async function sigIds() {
   if (!t) t = await api("POST", `${TL}/lists/${encodeURIComponent(l.id)}/tasks`, { title: SIG_TITLE, notes: "idle" });
   sig = { l: l.id, t: t.id }; store.set("sig", sig); return sig;
 }
-async function askKonex() {
+async function askKonex(all) {
   if (asking) return;
   asking = true;
-  syncBar("PC 레미에 코넥스 조회를 요청했어요…");
+  syncBar(all ? "PC 레미에 서비스접수대장 불러오기를 요청했어요…" : "PC 레미에 코넥스 조회를 요청했어요…");
   try {
     let s, ms = String(Date.now());
-    try { s = await guarded(sigIds); await guarded(() => api("PATCH", `${TL}/lists/${encodeURIComponent(s.l)}/tasks/${encodeURIComponent(s.t)}`, { notes: `req|${ms}` })); }
-    catch (e) { sig = null; store.del("sig"); s = await guarded(sigIds); await guarded(() => api("PATCH", `${TL}/lists/${encodeURIComponent(s.l)}/tasks/${encodeURIComponent(s.t)}`, { notes: `req|${ms}` })); }
+    try { s = await guarded(sigIds); await guarded(() => api("PATCH", `${TL}/lists/${encodeURIComponent(s.l)}/tasks/${encodeURIComponent(s.t)}`, { notes: `${all ? "reqall" : "req"}|${ms}` })); }
+    catch (e) { sig = null; store.del("sig"); s = await guarded(sigIds); await guarded(() => api("PATCH", `${TL}/lists/${encodeURIComponent(s.l)}/tasks/${encodeURIComponent(s.t)}`, { notes: `${all ? "reqall" : "req"}|${ms}` })); }
     loadTasks();
     for (let i = 0; i < 60; i++) {
       await sleep(1500);
       const t = await guarded(() => api("GET", `${TL}/lists/${encodeURIComponent(s.l)}/tasks/${encodeURIComponent(s.t)}`));
       const p = String(t.notes || "").split("|");
-      if (p[1] !== ms || p[0] === "req") { if (i === 6) syncBar("PC 레미가 코넥스를 조회하는 중… (최대 1분)"); continue; }
+      if (p[1] !== ms || p[0].startsWith("req")) { if (i === 6) syncBar("PC 레미가 코넥스를 조회하는 중… (최대 1분)"); continue; }
       if (p[0] === "done") {
         const n = +p[2] || 0, rm = +p[4] || 0;
-        syncBar((n ? `코넥스 새 접수 ${n}건을 오늘 할 일에 넣었어요` : `코넥스 조회 완료 · 새 접수 없음`) + (rm ? ` · 완료/삭제 ${rm}건 지움` : "") + ` (${p[3] || ""})`, "ok");
+        syncBar((n ? `코넥스 ${all ? "미처리" : "새"} 접수 ${n}건을 오늘 할 일에 넣었어요` : all ? `서비스접수대장 확인 완료 · 새로 넣을 접수 없음` : `코넥스 조회 완료 · 새 접수 없음`) + (rm ? ` · 완료/삭제 ${rm}건 지움` : "") + ` (${p[3] || ""})`, "ok");
         loadTasks(); loadUpcoming();
       } else syncBar("PC 레미: " + (p[2] || "조회하지 못했어요"), "err");
       setTimeout(() => syncBar(""), 9000);
@@ -438,13 +437,192 @@ async function askKonex() {
    PC 레미가 5분마다(또는 요청 때) 넣은 할 일이 폰을 따로 누르지 않아도 바로 보이게 */
 const LIVE_SEC = 15;
 function liveTick() {
-  if (document.hidden || !(tok && tok.exp > Date.now())) return;
+  if (document.hidden || !(tok && tok.exp > Date.now()) || sub === "h") return;
   loadTasks(true);
 }
 setInterval(liveTick, LIVE_SEC * 1000);
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && tok && tok.exp > Date.now()) { refreshAll(); loadTasks(); askKonex(); }
 });
+
+/* ───────── 처리 기록 (처리내용·사진) ─────────
+   할 일 메모 끝에 "[레미-처리] 날짜 · 폰 / 처리내용: … / 사진: 드라이브ID,…" (PC history.py 와 같은 형식)
+   사진은 내 구글 드라이브 '레미 처리사진' 폴더에 올림 (PC 레미가 내려받아 PC 폴더에 저장) */
+const PROC = "[레미-처리]", DRIVE = "https://www.googleapis.com/drive/v3/files";
+function parseProc(notes) {
+  notes = notes || ""; const i = notes.indexOf(PROC);
+  if (i < 0) return { base: notes, proc: null };
+  const lines = notes.slice(i + PROC.length).split("\n"), head = lines.shift().trim();
+  let photos = [], pc = 0; const text = [];
+  for (const l of lines) {
+    let m;
+    if ((m = l.match(/^사진:\s*(.*)$/))) photos = m[1].split(",").map(s => s.trim()).filter(Boolean);
+    else if ((m = l.match(/^PC사진:\s*(\d+)/))) pc = +m[1];
+    else text.push(l.replace(/^처리내용:\s?/, ""));
+  }
+  const k = head.indexOf("·");
+  return { base: notes.slice(0, i).replace(/\s+$/, ""), proc: { when: (k < 0 ? head : head.slice(0, k)).trim(), by: k < 0 ? "" : head.slice(k + 1).trim(), text: text.join("\n").trim(), photos, pc } };
+}
+function buildProc(base, p) {
+  return (base && base.trim() ? base.replace(/\s+$/, "") + "\n\n" : "") + `${PROC} ${p.when} · ${p.by}\n처리내용: ${p.text.trim()}`
+    + (p.photos.length ? `\n사진: ${p.photos.join(",")}` : "") + (p.pc ? `\nPC사진: ${p.pc}장` : "");
+}
+const nowStr = () => { const d = new Date(); return `${ymd(d)} ${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+const hasDrive = () => !!(tok && tok.exp > Date.now() && /drive\.file/.test(tok.sc || ""));
+async function ensureDrive() {
+  if (hasDrive()) return;
+  await gis();
+  await new Promise((ok, no) => { pending = { ok, no }; tokenClient.requestAccessToken({ prompt: "", scope: CFG.scopes }); });
+  if (!hasDrive()) throw new Error("사진을 올리려면 구글 드라이브 권한을 허용해 주세요.");
+}
+function shrink(file) {   // 큰 사진은 1600px JPEG 로 줄여 올림 (8초 안에 못 줄이면 원본 그대로)
+  return Promise.race([shrink1(file).catch(() => file), new Promise(ok => setTimeout(() => ok(file), 8000))]).then(b => b || file);
+}
+async function shrink1(file) {
+  const bmp = await createImageBitmap(file);
+  const k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
+  const c = document.createElement("canvas"); c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
+  c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+  return new Promise(ok => c.toBlob(ok, "image/jpeg", 0.85));
+}
+async function driveFolder() {
+  const cached = store.get("dfolder", "");
+  if (cached) return cached;
+  const q = encodeURIComponent("name='레미 처리사진' and mimeType='application/vnd.google-apps.folder' and trashed=false");
+  const r = await api("GET", `${DRIVE}?q=${q}&fields=files(id)&spaces=drive`);
+  const id = r.files && r.files[0] ? r.files[0].id : (await api("POST", DRIVE, { name: "레미 처리사진", mimeType: "application/vnd.google-apps.folder" })).id;
+  store.set("dfolder", id); return id;
+}
+async function driveUpload(blob, name) {
+  let folder = await driveFolder();
+  const send = async () => {
+    const b = "remy" + Math.random().toString(36).slice(2);
+    const body = new Blob([`--${b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name, mimeType: blob.type || "image/jpeg", parents: [folder] })}\r\n--${b}\r\nContent-Type: ${blob.type || "image/jpeg"}\r\n\r\n`, blob, `\r\n--${b}--`]);
+    return fetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id", { method: "POST", headers: { Authorization: "Bearer " + await getToken(false), "Content-Type": `multipart/related; boundary=${b}` }, body });
+  };
+  let r = await send();
+  if (r.status === 404) { store.del("dfolder"); folder = await driveFolder(); r = await send(); }   // 폴더를 지운 경우
+  if (!r.ok) throw new Error(`사진 올리기 실패 (${r.status})`);
+  return (await r.json()).id;
+}
+const phCache = {};
+async function photoUrl(id) {
+  if (!phCache[id]) phCache[id] = fetch(`${DRIVE}/${encodeURIComponent(id)}?alt=media`, { headers: { Authorization: "Bearer " + await getToken(false) } })
+    .then(r => { if (!r.ok) throw new Error(r.status); return r.blob(); }).then(b => URL.createObjectURL(b)).catch(e => { delete phCache[id]; throw e; });
+  return phCache[id];
+}
+function fillPhotos(root) {
+  if (!hasDrive()) return;
+  root.querySelectorAll("img[data-ph]:not([src])").forEach(img => photoUrl(img.dataset.ph).then(u => { img.src = u; }).catch(() => { img.alt = "사진 없음"; }));
+}
+
+function procSheet(t) {
+  const { base, proc: old } = parseProc(t.notes);
+  let files = [];
+  sheet(`<h3>처리 완료</h3><p style="margin:0 0 10px"><b>${esc(t.title)}</b></p>
+    <label class="f"><span>처리내용</span><textarea class="pt" id="pText" placeholder="예: 전등 안정기 교체 완료, 세대 확인함">${esc(old ? old.text : "")}</textarea></label>
+    <div class="row"><button class="btn" id="pPick">🖼️ 사진 선택</button><button class="btn" id="pCam">📷 촬영</button></div>
+    <input type="file" id="pFile" accept="image/*" multiple hidden><input type="file" id="pCamF" accept="image/*" capture="environment" hidden>
+    <div class="thumbs" id="pThumbs"></div>
+    <p id="pMsg" style="font-size:14px;color:var(--sub);min-height:1em"></p>
+    <div class="row"><button class="btn" id="pCancel">취소</button><button class="btn" id="pQuick">그냥 완료</button><button class="btn pri grow" id="pOk">✔ 완료 처리</button></div>`);
+  const draw = () => {
+    $("pThumbs").innerHTML = files.map((f, i) => `<div class="x"><img src="${f.url}" alt="처리 사진 ${i + 1}"><button data-rm="${i}" aria-label="빼기">×</button></div>`).join("");
+  };
+  const add = e => { for (const f of e.target.files) files.push({ f, url: URL.createObjectURL(f) }); e.target.value = ""; draw(); };
+  $("pFile").onchange = add; $("pCamF").onchange = add;
+  $("pPick").onclick = () => $("pFile").click();
+  $("pCam").onclick = () => $("pCamF").click();
+  $("pThumbs").onclick = e => { const i = e.target.dataset.rm; if (i !== undefined) { files.splice(+i, 1); draw(); } };
+  $("pCancel").onclick = closeSheet;
+  $("pQuick").onclick = async () => {
+    try { await guarded(() => api("PATCH", `${TASKS}/${encodeURIComponent(t.id)}`, { status: "completed" })); closeSheet(); loadTasks(); syncBar("완료했어요 🎉", "ok"); setTimeout(() => syncBar(""), 4000); }
+    catch (e) { $("pMsg").textContent = e.message; }
+  };
+  $("pOk").onclick = async () => {
+    const text = $("pText").value.trim();
+    const btns = ["pOk", "pQuick", "pCancel"].map($);
+    try {
+      if (files.length) await ensureDrive();          // 버튼 누른 바로 그때 권한 창 (팝업 차단 방지)
+      btns.forEach(b => b.disabled = true);
+      const ids = [];
+      for (let i = 0; i < files.length; i++) {
+        $("pMsg").textContent = `사진 올리는 중… ${i + 1}/${files.length}`;
+        const blob = await shrink(files[i].f);
+        ids.push(await guarded(() => driveUpload(blob, `${nowStr().replace(/[: ]/g, "")}_${t.title.slice(0, 30)}_${i + 1}.jpg`)));
+      }
+      $("pMsg").textContent = "저장하는 중…";
+      const notes = buildProc(base, { when: nowStr(), by: "폰", text: text || (old ? old.text : ""), photos: (old ? old.photos : []).concat(ids), pc: old ? old.pc : 0 });
+      await guarded(() => api("PATCH", `${TASKS}/${encodeURIComponent(t.id)}`, { notes, status: "completed" }));
+      closeSheet(); loadTasks();
+      syncBar(`처리 완료 · 처리내용${ids.length ? `과 사진 ${ids.length}장` : ""} 저장 (PC 레미에도 1분 안에 저장돼요)`, "ok"); setTimeout(() => syncBar(""), 7000);
+    } catch (e) { $("pMsg").textContent = e.message; btns.forEach(b => b.disabled = false); }
+  };
+}
+
+/* ───────── 처리 이력 ───────── */
+let sub = "t", hist = [];
+function setSub(s) {
+  sub = s;
+  $("segT").setAttribute("aria-pressed", s === "t"); $("segH").setAttribute("aria-pressed", s === "h");
+  $("tPane").hidden = s !== "t"; $("hPane").hidden = s !== "h";
+  if (s === "h") loadHist(); else loadTasks();
+}
+$("segT").onclick = () => setSub("t");
+$("segH").onclick = () => setSub("h");
+$("konexAll").onclick = () => askKonex(true);
+async function loadHist() {
+  $("hist").innerHTML = `<p class="empty">불러오는 중…</p>`;
+  const min = new Date(); min.setMonth(min.getMonth() - +$("hp").value);
+  try {
+    let items = [], pt = "";
+    for (let k = 0; k < 8; k++) {
+      const r = await guarded(() => api("GET", `${TASKS}?showCompleted=true&showHidden=true&completedMin=${encodeURIComponent(min.toISOString())}&maxResults=100${pt ? `&pageToken=${encodeURIComponent(pt)}` : ""}`));
+      items = items.concat(r.items || []);
+      if (!(pt = r.nextPageToken)) break;
+    }
+    hist = items.filter(t => t.status === "completed" && t.title).sort((a, b) => (b.completed || "").localeCompare(a.completed || ""));
+    drawHist();
+  } catch (e) { $("hist").innerHTML = `<p class="empty">${esc(e.message)}</p>`; }
+}
+function histWhen(t) { const p = parseProc(t.notes).proc; if (p && p.when) return p.when; const d = new Date(t.completed); return isNaN(d) ? "" : `${ymd(d)} ${pad(d.getHours())}:${pad(d.getMinutes())}`; }
+function drawHist() {
+  const q = $("hq").value.trim().toLowerCase();
+  const rows = hist.filter(t => !q || (t.title + " " + (t.notes || "")).toLowerCase().includes(q));
+  let day = "", h = "";
+  for (const t of rows) {
+    const p = parseProc(t.notes).proc, w = histWhen(t);
+    if (w.slice(0, 10) !== day) { day = w.slice(0, 10); h += `<div class="hday">${esc(day ? korDay(day) : "날짜 없음")}</div>`; }
+    const n = p ? p.photos.length + p.pc : 0;
+    h += `<div class="hi" data-hid="${esc(t.id)}"><div class="tt">${esc(t.title)}</div>
+      <div class="mt">${esc(w.slice(11))}${p && p.by ? ` · ${esc(p.by)}` : ""}${n ? ` · 사진 ${n}장` : ""}</div>
+      ${p && p.text ? `<div class="pt">${esc(p.text)}</div>` : ""}
+      ${p && p.photos.length && hasDrive() ? `<div class="thumbs">${p.photos.slice(0, 4).map(id => `<img data-ph="${esc(id)}" alt="처리 사진">`).join("")}</div>` : ""}</div>`;
+  }
+  $("hist").innerHTML = h || `<p class="empty">${q ? "찾는 이력이 없어요." : "이 기간에 완료한 일이 없어요."}</p>`;
+  fillPhotos($("hist"));
+}
+$("hq").addEventListener("input", drawHist);
+$("hp").onchange = loadHist;
+$("hist").onclick = e => {
+  const el = e.target.closest("[data-hid]"); if (!el) return;
+  const t = hist.find(x => x.id === el.dataset.hid); if (!t) return;
+  const { base, proc: p } = parseProc(t.notes);
+  sheet(`<h3>${esc(t.title)}</h3>
+    <p style="color:var(--sub);font-size:14px;margin:0">완료 ${esc(histWhen(t))}${p && p.by ? ` · ${esc(p.by)}에서 처리` : ""}</p>
+    ${p ? `<p style="white-space:pre-wrap">${esc(p.text || "(처리내용 없음)")}</p>` : `<p>처리내용 없이 완료한 일이에요.</p>`}
+    ${p && p.photos.length ? (hasDrive() ? p.photos.map(id => `<img class="bigph" data-ph="${esc(id)}" alt="처리 사진">`).join("") : `<button class="btn" id="hDrive">사진 ${p.photos.length}장 보기 (드라이브 권한 허용)</button>`) : ""}
+    ${p && p.pc ? `<p style="font-size:14px;color:var(--sub)">PC에서 붙인 사진 ${p.pc}장은 PC 레미의 처리이력 폴더에 있어요.</p>` : ""}
+    ${base.trim() ? `<p style="font-size:13px;color:var(--sub);white-space:pre-wrap">${esc(base.replace(/\[레미-코넥스\][^\n]*/g, "").trim())}</p>` : ""}
+    <div class="row"><button class="btn" id="hUndo">↩️ 할 일로 되돌리기</button><button class="btn pri grow" id="closeS">닫기</button></div>`);
+  fillPhotos($("sheet"));
+  $("closeS").onclick = closeSheet;
+  if ($("hDrive")) $("hDrive").onclick = async () => { try { await ensureDrive(); closeSheet(); drawHist(); el.click(); } catch (er) { toast(er.message, true); } };
+  $("hUndo").onclick = async () => {
+    try { await guarded(() => api("PATCH", `${TASKS}/${encodeURIComponent(t.id)}`, { status: "needsAction", completed: null })); closeSheet(); loadHist(); }
+    catch (er) { toast(er.message, true); }
+  };
+};
 
 /* ───────── 버전 ───────── */
 function showVersions(isNew) {
