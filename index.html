@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0a6fd6">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="레미">
+<title>레미</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Do+Hyeon&family=Noto+Sans+KR:wght@400;500;700&display=swap">
+<style>
+/* VOICE everyday: 주머니 속 개인 비서 앱, 빠르고 단단하게
+   IDEA 주머니 수첩: 하늘색 표지(상단 바), 안쪽은 받아 적는 칸·달력·할 일 장
+   PICTURE 받아 적기 칸 → 찾아낸 일정 카드 / 한 달 달력 / 할 일 체크 목록
+   COLOUR 흰 바탕, 진한 하늘색 #0a6fd6, 토마토 #e8452c 강조, 먹색 글자
+   TYPE Do Hyeon 제목 + Noto Sans KR 본문
+   LAYOUT 상단 바 + 스크롤 본문 + 하단 탭 3개(추가·달력·할 일), 폰 한 손 조작 */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0b1420);--ink:light-dark(#141a22,#e8eef6);--sub:light-dark(#5b6675,#9aa8b8);--line:light-dark(#dfe5ec,#22303f);--card:light-dark(#f4f7fb,#111d2b);--sky:light-dark(#0a6fd6,#2f8cf0);--skyd:light-dark(#0758ab,#1a6fd0);--tom:#e8452c;--ok:light-dark(#10794a,#3cc183)}
+*{box-sizing:border-box;min-width:0;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%}
+body{background:var(--bg);color:var(--ink);font:16px/1.5 "Noto Sans KR",system-ui,sans-serif;display:flex;flex-direction:column;overflow:hidden}
+.bar{background:var(--sky);color:#fff;padding:calc(env(safe-area-inset-top,0px) + 10px) 16px 12px;display:flex;align-items:center;gap:8px;flex:none}
+.bar h1{font:400 28px/1 "Do Hyeon",sans-serif;margin:0}
+.bar .dt{font-size:14px;opacity:.9;margin-left:2px}
+.bar .sp{flex:1}
+.ib{width:44px;height:44px;border:0;border-radius:12px;background:rgba(255,255,255,.14);color:#fff;display:grid;place-items:center;cursor:pointer;padding:0}
+.ib svg{width:22px;height:22px}
+.ib.spin svg{animation:sp 1s linear infinite}@keyframes sp{to{transform:rotate(360deg)}}
+main{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:14px 16px 24px}
+.view{max-width:680px;margin:0 auto}
+nav.tabs{flex:none;display:grid;grid-template-columns:repeat(3,1fr);border-top:1px solid var(--line);background:var(--bg);padding-bottom:env(safe-area-inset-bottom,0px)}
+nav.tabs button{border:0;background:none;color:var(--sub);font:500 13px/1.2 inherit;font-family:inherit;padding:8px 0 10px;display:flex;flex-direction:column;align-items:center;gap:3px;cursor:pointer;min-height:58px}
+nav.tabs button svg{width:24px;height:24px}
+nav.tabs button[aria-current=page]{color:var(--sky);font-weight:700}
+h2{font:400 22px/1.15 "Do Hyeon",sans-serif;margin:22px 0 8px}
+textarea,input[type=text],input[type=date],input[type=time]{width:100%;font:16px/1.4 inherit;font-family:inherit;color:var(--ink);background:var(--card);border:1.5px solid var(--line);border-radius:12px;padding:11px}
+textarea{min-height:110px;resize:vertical;background:var(--bg)}
+textarea:focus,input:focus,button:focus-visible{outline:3px solid color-mix(in srgb,var(--sky) 45%,transparent);outline-offset:1px}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;align-items:center}
+.grow{flex:1}
+.btn{font:500 16px/1 inherit;font-family:inherit;min-height:46px;padding:0 16px;border-radius:12px;border:1.5px solid var(--line);background:var(--bg);color:var(--ink);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px;text-decoration:none}
+.btn.pri{background:var(--sky);border-color:var(--sky);color:#fff;font-weight:700}
+.btn.dng{color:var(--tom);border-color:color-mix(in srgb,var(--tom) 40%,var(--line))}
+.btn:disabled{opacity:.55}
+.status{margin:8px 0 0;font-size:15px;color:var(--sub);min-height:1.3em}
+.status.err{color:var(--tom)}.status.ok{color:var(--ok)}
+.prog{height:6px;border-radius:3px;background:var(--line);overflow:hidden;margin-top:8px}.prog i{display:block;height:100%;background:var(--sky);width:0}
+.thumbs{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.thumb{position:relative;width:76px;height:76px;border-radius:10px;overflow:hidden;border:1px solid var(--line)}
+.thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.thumb button{position:absolute;top:3px;right:3px;width:26px;height:26px;border-radius:50%;border:0;background:rgba(0,0,0,.6);color:#fff;font-size:16px;line-height:1;padding:0}
+.found{border:2px solid var(--sky);border-radius:16px;padding:14px;margin-top:12px}
+.found h3{margin:0 0 10px;font:400 19px/1.2 "Do Hyeon",sans-serif;color:var(--sky)}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.full{grid-column:1/-1}
+.f span{display:block;font-size:13px;color:var(--sub);margin-bottom:3px}
+.chk{display:flex;align-items:center;gap:8px;font-size:15px}.chk input{width:22px;height:22px}
+.warn{color:var(--tom);font-size:14px;margin:8px 0 0}
+.ev{display:grid;grid-template-columns:4.4em minmax(0,1fr);gap:10px;padding:10px 0;border-bottom:1px solid var(--line);cursor:pointer;align-items:start}
+.ev .t{font:400 19px/1.2 "Do Hyeon",sans-serif;color:var(--sky);white-space:nowrap}
+.ev .t.all{font-size:14px;color:var(--sub);padding-top:2px}
+.ev .tt{font-weight:500;overflow-wrap:anywhere;border-left:4px solid var(--c,var(--sky));padding-left:8px}
+.ev .loc{font-size:14px;color:var(--sub);overflow-wrap:anywhere;padding-left:12px}
+.ev .dd{font-size:13px;color:var(--sub);padding-left:12px}
+.empty{color:var(--sub);padding:14px 0}
+.mh{display:flex;align-items:center;gap:6px}
+.mh b{font:400 24px/1 "Do Hyeon",sans-serif;flex:1}
+.mh .btn{min-height:40px;padding:0 12px}
+.cal{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));margin-top:8px;border-top:1px solid var(--line)}
+.cal .wd{font-size:12px;color:var(--sub);text-align:center;padding:6px 0}
+.cal .wd:first-child,.cal .c.sun .n{color:var(--tom)}
+.cal .wd:last-child,.cal .c.sat .n{color:var(--sky)}
+.cal .c{border:0;background:none;font-family:inherit;color:var(--ink);min-height:62px;padding:4px 2px;display:flex;flex-direction:column;align-items:center;gap:2px;border-bottom:1px solid var(--line);cursor:pointer}
+.cal .c.out{opacity:.35}
+.cal .c .n{font-size:15px;width:28px;height:28px;display:grid;place-items:center;border-radius:50%}
+.cal .c.today .n{background:var(--sky);color:#fff!important;font-weight:700}
+.cal .c.sel{background:color-mix(in srgb,var(--sky) 12%,transparent);border-radius:10px}
+.cal .dots{display:flex;gap:3px;flex-wrap:wrap;justify-content:center;max-width:100%}
+.cal .dots i{width:6px;height:6px;border-radius:50%;background:var(--c,var(--sky))}
+.task{display:flex;gap:10px;align-items:flex-start;padding:10px 0;border-bottom:1px solid var(--line)}
+.task input{width:24px;height:24px;flex:none;margin-top:1px;accent-color:var(--sky)}
+.task .tx{flex:1;overflow-wrap:anywhere}
+.task .tx small{display:block;color:var(--sub);font-size:13px}
+.task.done .tx{color:var(--sub);text-decoration:line-through}
+.task button{border:0;background:none;color:var(--sub);font-size:20px;width:36px;height:36px;padding:0;cursor:pointer}
+.over{position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;align-items:flex-end;justify-content:center;z-index:10}
+.over[hidden]{display:none}
+.sheet{background:var(--bg);width:100%;max-width:680px;border-radius:20px 20px 0 0;padding:18px 16px calc(18px + env(safe-area-inset-bottom,0px));max-height:88%;overflow-y:auto}
+.sheet h3{font:400 24px/1.15 "Do Hyeon",sans-serif;margin:0 0 6px;overflow-wrap:anywhere}
+.sheet p{margin:6px 0;overflow-wrap:anywhere}
+.sheet .memo{white-space:pre-wrap;color:var(--sub);font-size:14px;background:var(--card);border-radius:10px;padding:10px;max-height:200px;overflow:auto}
+.login{position:fixed;inset:0;background:var(--sky);color:#fff;z-index:20;display:flex;flex-direction:column;justify-content:center;padding:24px max(24px,env(safe-area-inset-left,0px));overflow-y:auto}
+.login[hidden]{display:none}
+.login h1{font:400 52px/1 "Do Hyeon",sans-serif;margin:0 0 8px}
+.login p{font-size:16px;opacity:.95;max-width:30em}
+.login .btn{background:#fff;color:#0a4f98;border:0;font-weight:700;min-height:52px;margin-top:14px;max-width:340px}
+.login input{background:rgba(255,255,255,.95);color:#141a22;max-width:520px}
+.login ol{padding-left:20px;font-size:15px;max-width:34em}
+.login code{background:rgba(255,255,255,.18);padding:1px 5px;border-radius:5px;overflow-wrap:anywhere}
+.install{display:flex;gap:10px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:10px 12px;margin-bottom:12px}
+.install[hidden]{display:none}
+.install p{margin:0;flex:1;font-size:15px}
+@media(max-width:380px){.grid{grid-template-columns:minmax(0,1fr)}}
+</style>
+</head>
+<body>
+<header class="bar">
+  <h1>레미</h1><span class="dt" id="dt"></span><span class="sp"></span>
+  <button class="ib" id="refresh" aria-label="새로고침"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M20 12a8 8 0 1 1-2.3-5.6"/><path d="M20 4v5h-5"/></svg></button>
+  <button class="ib" id="gear" aria-label="설정"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1"/></svg></button>
+</header>
+
+<main>
+  <section class="view" id="v-add">
+    <div class="install" id="install" hidden><p>홈 화면에 레미 앱을 설치할 수 있어요.</p><button class="btn pri" id="doInstall">설치</button></div>
+    <label for="txt" style="font-weight:700">빠른 추가</label>
+    <textarea id="txt" placeholder="예) 내일 오후 3시 치과 / 우유 사기&#10;공문·카톡 글을 붙여넣거나, 아래 '사진'으로 포스터·캡처를 넣어도 돼요"></textarea>
+    <div class="thumbs" id="thumbs"></div>
+    <div class="row">
+      <label class="btn" for="pic">사진</label><input id="pic" type="file" accept="image/*" hidden>
+      <label class="btn" for="cam">촬영</label><input id="cam" type="file" accept="image/*" capture="environment" hidden>
+      <span class="grow"></span>
+      <button class="btn pri" id="go">일정 찾기</button>
+    </div>
+    <div class="prog" id="prog" hidden><i></i></div>
+    <p class="status" id="st" role="status"></p>
+    <div id="found"></div>
+    <h2>다가오는 일정</h2>
+    <div id="upcoming"><p class="empty">불러오는 중…</p></div>
+  </section>
+
+  <section class="view" id="v-cal" hidden>
+    <div class="mh"><button class="btn" id="prev" aria-label="이전 달">‹</button><b id="mtitle"></b><button class="btn" id="todayBtn">오늘</button><button class="btn" id="next" aria-label="다음 달">›</button></div>
+    <div class="cal" id="cal"></div>
+    <h2 id="dayTitle"></h2>
+    <div id="dayList"></div>
+    <div class="row"><button class="btn grow" id="addOnDay">이 날에 일정 추가</button></div>
+  </section>
+
+  <section class="view" id="v-tasks" hidden>
+    <div class="row" style="margin-top:0"><input type="text" id="newTask" class="grow" placeholder="할 일 입력 (예: 보고서 제출 금요일)" style="flex:1"><button class="btn pri" id="addTask">추가</button></div>
+    <div id="tasks"><p class="empty">불러오는 중…</p></div>
+    <div class="row"><button class="btn" id="clearDone">완료한 일 숨기기</button></div>
+  </section>
+</main>
+
+<nav class="tabs" aria-label="화면">
+  <button data-v="add" aria-current="page"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>추가</button>
+  <button data-v="cal"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3.5" y="5" width="17" height="15.5" rx="2.5"/><path d="M3.5 10h17M8 3v4M16 3v4"/></svg>달력</button>
+  <button data-v="tasks"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7l2 2 4-4M4 16l2 2 4-4M13 7h7M13 16h7"/></svg>할 일</button>
+</nav>
+
+<div class="over" id="over" hidden><div class="sheet" id="sheet" role="dialog" aria-modal="true"></div></div>
+
+<div class="login" id="login" hidden>
+  <h1>레미</h1>
+  <p>글이나 사진을 넣으면 일정이름·날짜·시간·장소를 찾아 구글 캘린더에 넣어 주는 내 개인비서 레미예요. PC의 레미와 같은 구글 계정으로 로그인하세요.</p>
+  <div id="loginBody"></div>
+</div>
+
+<script src="config.js"></script>
+<script src="parse.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

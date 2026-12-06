@@ -1,0 +1,397 @@
+/* 레미(Remy) 앱 (안드로이드 설치형 웹앱) - 구글 캘린더·할 일 직접 연동 */
+(() => {
+const P = window.IJParse;
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const pad = n => String(n).padStart(2, "0");
+const ymd = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const pd = s => { const [y, m, d] = s.split("-").map(Number); return new Date(y, m - 1, d); };
+const addDays = (s, n) => { const d = pd(s); d.setDate(d.getDate() + n); return ymd(d); };
+const WD = "일월화수목금토";
+const korDay = s => { const d = pd(s); return `${d.getMonth() + 1}월 ${d.getDate()}일 (${WD[d.getDay()]})`; };
+const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Seoul";
+const off = () => { const m = -new Date().getTimezoneOffset(); return `${m >= 0 ? "+" : "-"}${pad(Math.floor(Math.abs(m) / 60))}:${pad(Math.abs(m) % 60)}`; };
+const GC = { "1": "#7986CB", "2": "#33B679", "3": "#8E24AA", "4": "#E67C73", "5": "#F6BF26", "6": "#F4511E", "7": "#039BE5", "8": "#616161", "9": "#3F51B5", "10": "#0B8043", "11": "#D50000" };
+const store = {
+  get(k, d) { try { const v = localStorage.getItem("ij_" + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem("ij_" + k, JSON.stringify(v)); } catch {} },
+  del(k) { try { localStorage.removeItem("ij_" + k); } catch {} },
+};
+const today = () => new Date();
+$("dt").textContent = korDay(ymd(today()));
+
+/* ───────── 구글 로그인 (Google Identity Services) ───────── */
+const CFG = window.IJ_CONFIG || {};
+let clientId = CFG.clientId || store.get("cid", "");
+let tokenClient = null, pending = null;
+let tok = store.get("tok", null);    // {t, exp}
+
+function loadScript(src) {
+  return new Promise((ok, no) => { const s = document.createElement("script"); s.src = src; s.async = true; s.onload = ok; s.onerror = () => no(new Error("불러오기 실패: " + src)); document.head.appendChild(s); });
+}
+let gisReady = null;
+function gis() {
+  if (!gisReady) gisReady = loadScript("https://accounts.google.com/gsi/client").then(() => {
+    tokenClient = google.accounts.oauth2.initTokenClient({
+      client_id: clientId, scope: CFG.scopes,
+      callback: r => {
+        const p = pending; pending = null;
+        if (r.error) { p && p.no(new Error(r.error_description || r.error)); return; }
+        tok = { t: r.access_token, exp: Date.now() + (r.expires_in - 120) * 1000 };
+        store.set("tok", tok); store.set("signed", true);
+        p && p.ok(tok.t);
+      },
+      error_callback: e => { const p = pending; pending = null; p && p.no(new Error(e.type === "popup_closed" ? "로그인 창이 닫혔어요." : (e.message || e.type))); },
+    });
+  });
+  return gisReady;
+}
+async function getToken(interactive) {
+  if (tok && tok.exp > Date.now()) return tok.t;
+  if (!interactive) throw Object.assign(new Error("로그인 필요"), { code: "auth" });
+  await gis();
+  return new Promise((ok, no) => { pending = { ok, no }; tokenClient.requestAccessToken({ prompt: store.get("signed", false) ? "" : "consent" }); });
+}
+async function api(method, url, body, retry = true) {
+  const t = await getToken(false);
+  const r = await fetch(url, { method, headers: { Authorization: "Bearer " + t, ...(body ? { "Content-Type": "application/json" } : {}) }, body: body ? JSON.stringify(body) : undefined });
+  if (r.status === 401 && retry) { tok = null; store.del("tok"); throw Object.assign(new Error("로그인이 만료됐어요."), { code: "auth" }); }
+  if (!r.ok) { let m = r.statusText; try { m = (await r.json()).error.message; } catch {} throw new Error(`구글 오류 ${r.status}: ${m}`); }
+  return r.status === 204 ? null : r.json();
+}
+const CAL = "https://www.googleapis.com/calendar/v3/calendars/primary/events";
+const TASKS = "https://tasks.googleapis.com/tasks/v1/lists/@default/tasks";
+
+function showLogin(msg) {
+  const b = $("loginBody");
+  if (!clientId) {
+    b.innerHTML = `<p><b>처음 한 번만 설정이 필요해요.</b> 구글 클라우드에서 만든 '웹 애플리케이션' 클라이언트 ID를 넣어 주세요.</p>
+      <input type="text" id="cidIn" placeholder="xxxxxxxx.apps.googleusercontent.com" autocomplete="off">
+      <button class="btn" id="cidSave">저장</button>
+      <p style="font-size:14px">${esc(location.origin)} 주소를 그 클라이언트의 '승인된 JavaScript 원본'에 넣어야 해요.</p>`;
+    $("cidSave").onclick = () => { const v = $("cidIn").value.trim(); if (!/\.apps\.googleusercontent\.com$/.test(v)) { alert2("클라이언트 ID 형식이 아니에요."); return; } clientId = v; store.set("cid", v); gisReady = null; showLogin(); };
+  } else {
+    b.innerHTML = `<button class="btn" id="signin">구글 계정으로 로그인</button>${msg ? `<p style="margin-top:12px">${esc(msg)}</p>` : ""}`;
+    $("signin").onclick = async () => {
+      try { await getToken(true); $("login").hidden = true; loadAll(); }
+      catch (e) { showLogin("로그인하지 못했어요: " + e.message + (/idpiframe|origin|redirect/i.test(e.message) ? " (클라이언트의 JavaScript 원본 설정을 확인해 주세요)" : "")); }
+    };
+  }
+  $("login").hidden = false;
+}
+function alert2(m) { const s = $("st"); s.textContent = m; s.className = "status err"; }
+async function guarded(fn) {
+  try { return await fn(); }
+  catch (e) {
+    if (e.code === "auth") {
+      try { await getToken(true); return await fn(); } catch (e2) { showLogin("다시 로그인해 주세요."); throw e2; }
+    }
+    throw e;
+  }
+}
+
+/* ───────── 화면 전환 ───────── */
+let view = "add";
+function go(v) {
+  view = v;
+  for (const s of ["add", "cal", "tasks"]) $("v-" + s).hidden = s !== v;
+  document.querySelectorAll("nav.tabs button").forEach(b => { if (b.dataset.v === v) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current"); });
+  document.querySelector("main").scrollTop = 0;
+  if (v === "cal") loadMonth(); if (v === "tasks") loadTasks();
+}
+document.querySelectorAll("nav.tabs button").forEach(b => b.onclick = () => go(b.dataset.v));
+
+/* ───────── 일정 읽기 ───────── */
+const isDuty = e => /당직|숙직|일직/.test(e.summary || "") || /^\[일정비서-당직\]/.test(e.description || "");
+const evDate = e => e.start?.date || (e.start?.dateTime || "").slice(0, 10);
+const evEnd = e => e.end?.date ? addDays(e.end.date, -1) : (e.end?.dateTime || "").slice(0, 10) || evDate(e);
+const evColor = e => GC[e.colorId] || (isDuty(e) ? "var(--tom)" : "var(--sky)");
+async function listEvents(from, to) {
+  const q = new URLSearchParams({ timeMin: `${from}T00:00:00${off()}`, timeMax: `${to}T23:59:59${off()}`, singleEvents: "true", orderBy: "startTime", maxResults: "250" });
+  const r = await guarded(() => api("GET", `${CAL}?${q}`));
+  return (r.items || []).filter(e => e.status !== "cancelled");
+}
+let evCache = {};   // id -> event
+function evRow(e, showDate) {
+  evCache[e.id] = e;
+  const tm = e.start?.dateTime ? `<div class="t">${esc(e.start.dateTime.slice(11, 16))}</div>` : `<div class="t all">종일</div>`;
+  const multi = evEnd(e) > evDate(e) ? ` ~ ${esc(korDay(evEnd(e)))}` : "";
+  return `<div class="ev" data-id="${esc(e.id)}" style="--c:${evColor(e)}">${tm}<div>
+    <div class="tt">${esc(e.summary || "(제목 없음)")}</div>
+    ${showDate || multi ? `<div class="dd">${showDate ? esc(korDay(evDate(e))) : ""}${multi}</div>` : ""}
+    ${e.location ? `<div class="loc">${esc(e.location)}</div>` : ""}</div></div>`;
+}
+document.addEventListener("click", e => { const r = e.target.closest(".ev[data-id]"); if (r && evCache[r.dataset.id]) openEvent(evCache[r.dataset.id]); });
+
+async function loadUpcoming() {
+  const t = ymd(today());
+  try {
+    const evs = await listEvents(t, addDays(t, 30));
+    const now = Date.now();
+    const up = evs.filter(e => e.end?.dateTime ? new Date(e.end.dateTime) > now : evEnd(e) >= t).slice(0, 8);
+    $("upcoming").innerHTML = up.length ? up.map(e => evRow(e, true)).join("") : `<p class="empty">앞으로 30일 동안 일정이 없어요.</p>`;
+  } catch (e) { $("upcoming").innerHTML = `<p class="empty">${esc(e.message)}</p>`; }
+}
+
+/* ───────── 달력 ───────── */
+let month = (() => { const d = today(); return new Date(d.getFullYear(), d.getMonth(), 1); })();
+let selDay = ymd(today()), monthEvents = [];
+async function loadMonth() {
+  const first = new Date(month), start = new Date(first); start.setDate(1 - first.getDay());
+  const end = new Date(start); end.setDate(start.getDate() + 41);
+  $("mtitle").textContent = `${month.getFullYear()}년 ${month.getMonth() + 1}월`;
+  drawCal(start);
+  try { monthEvents = await listEvents(ymd(start), ymd(end)); drawCal(start); }
+  catch (e) { $("dayList").innerHTML = `<p class="empty">${esc(e.message)}</p>`; }
+}
+function eventsOn(d) { return monthEvents.filter(e => evDate(e) <= d && evEnd(e) >= d); }
+function drawCal(start) {
+  const t = ymd(today());
+  let h = [..."일월화수목금토"].map(w => `<div class="wd">${w}</div>`).join("");
+  for (let i = 0; i < 42; i++) {
+    const d = new Date(start); d.setDate(start.getDate() + i);
+    const s = ymd(d), evs = eventsOn(s);
+    const cls = ["c", d.getMonth() !== month.getMonth() ? "out" : "", s === t ? "today" : "", s === selDay ? "sel" : "", d.getDay() === 0 ? "sun" : "", d.getDay() === 6 ? "sat" : ""].join(" ");
+    h += `<button class="${cls}" data-d="${s}" aria-label="${esc(korDay(s))} 일정 ${evs.length}개"><span class="n">${d.getDate()}</span><span class="dots">${evs.slice(0, 4).map(e => `<i style="--c:${evColor(e)}"></i>`).join("")}</span></button>`;
+  }
+  $("cal").innerHTML = h;
+  drawDay();
+}
+function drawDay() {
+  $("dayTitle").textContent = korDay(selDay) + (selDay === ymd(today()) ? " · 오늘" : "");
+  const evs = eventsOn(selDay);
+  $("dayList").innerHTML = evs.length ? evs.map(e => evRow(e)).join("") : `<p class="empty">일정이 없어요.</p>`;
+}
+$("cal").onclick = e => { const b = e.target.closest("button[data-d]"); if (!b) return; selDay = b.dataset.d; document.querySelectorAll(".cal .c").forEach(c => c.classList.toggle("sel", c.dataset.d === selDay)); drawDay(); };
+$("prev").onclick = () => { month.setMonth(month.getMonth() - 1); loadMonth(); };
+$("next").onclick = () => { month.setMonth(month.getMonth() + 1); loadMonth(); };
+$("todayBtn").onclick = () => { const d = today(); month = new Date(d.getFullYear(), d.getMonth(), 1); selDay = ymd(d); loadMonth(); };
+$("addOnDay").onclick = () => { showFound([{ title: "", date: selDay, end_date: "", start_time: "", end_time: "", location: "", memo: "" }], ""); go("add"); setTimeout(() => $("t0")?.focus(), 50); };
+
+/* ───────── 일정 상세 시트 ───────── */
+function sheet(html) { $("sheet").innerHTML = html; $("over").hidden = false; }
+function closeSheet() { $("over").hidden = true; }
+$("over").onclick = e => { if (e.target === $("over")) closeSheet(); };
+function openEvent(e) {
+  const when = e.start?.dateTime ? `${korDay(evDate(e))} ${e.start.dateTime.slice(11, 16)}${e.end?.dateTime ? " ~ " + e.end.dateTime.slice(11, 16) : ""}`
+    : `${korDay(evDate(e))}${evEnd(e) > evDate(e) ? " ~ " + korDay(evEnd(e)) : ""} 종일`;
+  const q = encodeURIComponent(e.location || "");
+  sheet(`<h3>${esc(e.summary || "(제목 없음)")}</h3><p>${esc(when)}</p>
+    ${e.location ? `<p>${esc(e.location)}</p><div class="row"><a class="btn" href="https://www.google.com/maps/search/?api=1&query=${q}" target="_blank" rel="noopener">지도</a><a class="btn" href="https://www.google.com/maps/dir/?api=1&destination=${q}" target="_blank" rel="noopener">길찾기</a></div>` : ""}
+    ${e.description ? `<p class="memo">${esc(e.description)}</p>` : ""}
+    <div class="row">${/^https:\/\//.test(e.htmlLink || "") ? `<a class="btn" href="${esc(e.htmlLink)}" target="_blank" rel="noopener">구글 캘린더에서 수정</a>` : ""}<span class="grow"></span><button class="btn dng" id="delEv">삭제</button></div>
+    <div class="row"><button class="btn grow" id="closeS">닫기</button></div>`);
+  $("closeS").onclick = closeSheet;
+  $("delEv").onclick = async () => {
+    const b = $("delEv");
+    if (!b.dataset.sure) { b.dataset.sure = 1; b.textContent = "정말 삭제"; return; }
+    b.disabled = true;
+    try { await guarded(() => api("DELETE", `${CAL}/${encodeURIComponent(e.id)}`)); closeSheet(); toast("일정을 지웠어요."); refreshAll(); }
+    catch (err) { b.disabled = false; b.textContent = "삭제"; toast(err.message, true); }
+  };
+}
+function toast(m, err) { const s = $("st"); s.textContent = m; s.className = "status " + (err ? "err" : "ok"); if (view !== "add") { sheet(`<p>${esc(m)}</p><div class="row"><button class="btn grow" id="closeS">확인</button></div>`); $("closeS").onclick = closeSheet; } }
+
+/* ───────── 빠른 추가 ───────── */
+let images = [];
+async function prep(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((ok, no) => { const i = new Image(); i.onload = () => ok(i); i.onerror = no; i.src = url; });
+    const big = Math.max(img.naturalWidth, img.naturalHeight);
+    const k = big > 2400 ? 2400 / big : big < 1400 ? Math.min(2.2, 1400 / big) : 1;
+    const c = document.createElement("canvas");
+    c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k);
+    const g = c.getContext("2d"); g.drawImage(img, 0, 0, c.width, c.height);
+    return { canvas: c, url: c.toDataURL("image/jpeg", .7) };
+  } finally { URL.revokeObjectURL(url); }
+}
+async function addImages(files) {
+  for (const f of files) {
+    if (!f.type.startsWith("image/")) continue;
+    if (images.length >= 3) { alert2("사진은 한 번에 3장까지 넣을 수 있어요."); break; }
+    try { images.push(await prep(f)); } catch { alert2("사진을 열 수 없어요."); }
+  }
+  $("thumbs").innerHTML = images.map((im, i) => `<div class="thumb"><img src="${im.url}" alt="넣은 사진 ${i + 1}"><button data-rm="${i}" aria-label="사진 빼기">×</button></div>`).join("");
+  if (images.length) { const s = $("st"); s.className = "status"; s.textContent = "사진을 넣었어요. '일정 찾기'를 눌러 주세요."; }
+}
+$("thumbs").onclick = e => { const i = e.target.dataset.rm; if (i === undefined) return; images.splice(+i, 1); addImages([]); };
+$("pic").onchange = e => { addImages([...e.target.files]); e.target.value = ""; };
+$("cam").onchange = e => { addImages([...e.target.files]); e.target.value = ""; };
+$("txt").addEventListener("paste", e => { const f = [...(e.clipboardData?.files || [])].filter(x => x.type.startsWith("image/")); if (f.length) { e.preventDefault(); addImages(f); } });
+
+let ocrWorker = null;
+async function ocr(canvas, onProg) {
+  if (!window.Tesseract) await loadScript("https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js");
+  if (!ocrWorker) ocrWorker = await Tesseract.createWorker("kor+eng", 1, { logger: m => onProg(m) });
+  const { data } = await ocrWorker.recognize(canvas);
+  return data.text || "";
+}
+function progress(p, label) {
+  $("prog").hidden = p === null; if (p !== null) $("prog").firstElementChild.style.width = Math.round(p * 100) + "%";
+  if (label) { const s = $("st"); s.className = "status"; s.textContent = label; }
+}
+
+$("go").onclick = async () => {
+  let text = $("txt").value.trim();
+  if (!text && !images.length) { alert2("글을 쓰거나 사진을 넣어 주세요."); $("txt").focus(); return; }
+  $("go").disabled = true;
+  try {
+    let fromImg = "";
+    if (images.length) {
+      for (let i = 0; i < images.length; i++) {
+        progress(0, `사진 ${i + 1}/${images.length} 글자 읽는 중…`);
+        const t = await ocr(images[i].canvas, m => {
+          if (m.status === "recognizing text") progress(m.progress, `사진 ${i + 1}/${images.length} 글자 읽는 중… ${Math.round(m.progress * 100)}%`);
+          else if (/load|initializ/.test(m.status)) progress(m.progress || 0, "처음 한 번은 글자 인식 자료를 내려받아요 (약 10MB)…");
+        });
+        fromImg += (fromImg ? "\n" : "") + P.cleanOcr(t);
+      }
+      progress(null);
+      if (!fromImg.trim()) { alert2("사진에서 글자를 찾지 못했어요. 글씨가 크게 보이게 다시 찍어 주세요."); return; }
+    }
+    const all = [text, fromImg].filter(Boolean).join("\n");
+    if (!images.length) {
+      const q = P.parseQuick(text, today());
+      if (q.kind === "task") { await addTask(q.title, ""); $("txt").value = ""; toast(`할 일에 추가했어요: ${q.title}`); return; }
+      if (q.kind === "event") { showFound([q.event], text); return; }
+    }
+    const r = P.parseText(all, today());
+    if (!r) { alert2("일정을 찾지 못했어요."); return; }
+    showFound(r.mode === "multi" ? r.items : [r.event], all, !!images.length);
+  } catch (e) { progress(null); alert2(e.message || String(e)); }
+  finally { $("go").disabled = false; }
+};
+
+let srcText = "";
+function showFound(list, src, fromImg) {
+  srcText = src || "";
+  const s = $("st"); s.className = "status";
+  s.textContent = list.length > 1 ? `${list.length}개 찾았어요. 확인하고 등록하세요.` : src ? `${fromImg ? "사진" : "글"}에서 찾았어요. 확인하고 고쳐서 등록하세요.` : "";
+  $("found").innerHTML = list.map((e, i) => `
+  <div class="found">
+    <h3>${list.length > 1 ? "찾은 일정 " + (i + 1) : src ? "찾은 일정" : "새 일정"}</h3>
+    <div class="grid">
+      <label class="f full"><span>일정 이름</span><input type="text" id="t${i}" value="${esc(e.title)}"></label>
+      <label class="f"><span>날짜</span><input type="date" id="d${i}" value="${esc(e.date || ymd(today()))}"></label>
+      <label class="f"><span>끝나는 날 (여러 날)</span><input type="date" id="e${i}" value="${esc(e.end_date)}"></label>
+      <label class="f"><span>시작 시간</span><input type="time" id="s${i}" value="${esc(e.start_time)}"></label>
+      <label class="f"><span>끝 시간</span><input type="time" id="n${i}" value="${esc(e.end_time)}"></label>
+      <label class="f full"><span>장소</span><input type="text" id="l${i}" value="${esc(e.location)}" placeholder="장소 없음"></label>
+      <label class="f full"><span>메모</span><input type="text" id="m${i}" value="${esc(e.memo)}"></label>
+      <label class="chk full"><input type="checkbox" id="a${i}" ${e.start_time ? "" : "checked"}> 종일 일정 (시간 없음)</label>
+    </div>
+    ${e.guessed ? `<p class="warn">날짜를 못 찾아서 오늘로 넣었어요. 날짜를 꼭 확인해 주세요.</p>` : ""}
+    <div class="row"><button class="btn pri grow" data-add="${i}">구글 캘린더에 등록</button><button class="btn" data-skip="${i}">빼기</button></div>
+  </div>`).join("");
+  list.forEach((_, i) => $("s" + i).addEventListener("input", ev => { if (ev.target.value) $("a" + i).checked = false; }));
+}
+$("found").onclick = async e => {
+  const b = e.target.closest("button"); if (!b) return;
+  if (b.dataset.skip !== undefined) { b.closest(".found").remove(); return; }
+  if (b.dataset.add === undefined) return;
+  const i = b.dataset.add, v = k => $(k + i).value.trim();
+  const date = v("d"); if (!date) { alert2("날짜를 넣어 주세요."); return; }
+  const allDay = $("a" + i).checked || !v("s");
+  const endDate = v("e") && v("e") >= date ? v("e") : date;
+  const body = { summary: v("t") || "새 일정" };
+  if (allDay) { body.start = { date }; body.end = { date: addDays(endDate, 1) }; }
+  else {
+    let et = v("n"), ed = endDate;
+    if (!et || (ed === date && et <= v("s"))) { const d = new Date(pd(date).getTime() + ((+v("s").slice(0, 2)) * 60 + +v("s").slice(3) + 60) * 60000); ed = ymd(d); et = `${pad(d.getHours())}:${pad(d.getMinutes())}`; }
+    body.start = { dateTime: `${date}T${v("s")}:00`, timeZone: TZ }; body.end = { dateTime: `${ed}T${et}:00`, timeZone: TZ };
+  }
+  if (v("l")) body.location = v("l");
+  body.description = [v("m"), srcText ? "[원문]\n" + srcText.slice(0, 1500) : "", "(레미 앱에서 등록)"].filter(Boolean).join("\n\n");
+  b.disabled = true; b.textContent = "등록하는 중…";
+  try {
+    await guarded(() => api("POST", CAL, body));
+    b.closest(".found").innerHTML = `<h3>등록 완료</h3><p style="margin:0">${esc(korDay(date))} ${allDay ? "종일" : esc(v("s"))} · ${esc(body.summary)}</p>`;
+    toast("구글 캘린더에 등록했어요. PC 레미에도 곧 보여요.");
+    if (!$("found").querySelector("[data-add]")) { $("txt").value = ""; images = []; addImages([]); $("st").textContent = "구글 캘린더에 등록했어요."; }
+    refreshAll();
+  } catch (err) { b.disabled = false; b.textContent = "구글 캘린더에 등록"; alert2(err.message); }
+};
+
+/* ───────── 할 일 ───────── */
+let tasks = [];
+async function loadTasks() {
+  try {
+    const r = await guarded(() => api("GET", `${TASKS}?showCompleted=true&showHidden=false&maxResults=100`));
+    tasks = (r.items || []).filter(t => t.title);
+    tasks.sort((a, b) => (a.status === "completed") - (b.status === "completed") || (a.due || "9").localeCompare(b.due || "9"));
+    drawTasks();
+  } catch (e) { $("tasks").innerHTML = `<p class="empty">${esc(e.message)}</p>`; }
+}
+function drawTasks() {
+  $("tasks").innerHTML = tasks.length ? tasks.map(t => `
+    <div class="task ${t.status === "completed" ? "done" : ""}"><input type="checkbox" data-tg="${esc(t.id)}" ${t.status === "completed" ? "checked" : ""} aria-label="완료">
+      <div class="tx">${esc(t.title)}${t.due ? `<small>${esc(korDay(t.due.slice(0, 10)))}까지</small>` : ""}${t.notes ? `<small>${esc(t.notes.slice(0, 80))}</small>` : ""}</div>
+      <button data-rmt="${esc(t.id)}" aria-label="삭제">×</button></div>`).join("") : `<p class="empty">할 일을 모두 끝냈어요!</p>`;
+}
+async function addTask(title, due) {
+  const body = { title }; if (due) body.due = `${due}T00:00:00.000Z`;
+  await guarded(() => api("POST", TASKS, body));
+  if (view === "tasks") loadTasks();
+}
+$("addTask").onclick = async () => {
+  const raw = $("newTask").value.trim(); if (!raw) return;
+  const ds = P.findDates(raw, today());
+  const title = ds.length ? (raw.slice(0, ds[0].i) + raw.slice(ds[0].j)).replace(/\s*(까지)\s*/g, " ").trim() || raw : raw;
+  try { await addTask(title, ds[0]?.d || ""); $("newTask").value = ""; loadTasks(); } catch (e) { toast(e.message, true); }
+};
+$("newTask").addEventListener("keydown", e => { if (e.key === "Enter") $("addTask").click(); });
+$("tasks").onclick = async e => {
+  const tg = e.target.dataset.tg, rm = e.target.dataset.rmt;
+  try {
+    if (tg) { await guarded(() => api("PATCH", `${TASKS}/${encodeURIComponent(tg)}`, e.target.checked ? { status: "completed" } : { status: "needsAction", completed: null })); loadTasks(); }
+    if (rm) { await guarded(() => api("DELETE", `${TASKS}/${encodeURIComponent(rm)}`)); loadTasks(); }
+  } catch (err) { toast(err.message, true); loadTasks(); }
+};
+$("clearDone").onclick = async () => { try { await guarded(() => api("POST", "https://tasks.googleapis.com/tasks/v1/lists/@default/clear")); loadTasks(); } catch (e) { toast(e.message, true); } };
+
+/* ───────── 설정 ───────── */
+$("gear").onclick = () => {
+  sheet(`<h3>설정</h3>
+    <p>구글 연결: ${tok && tok.exp > Date.now() ? "연결됨" : "로그인 필요"}</p>
+    <label class="f"><span>웹 클라이언트 ID</span><input type="text" id="cidE" value="${esc(clientId)}" autocomplete="off"></label>
+    <div class="row"><button class="btn" id="cidS">ID 저장</button><button class="btn dng" id="logout">로그아웃</button></div>
+    <p style="font-size:14px;color:var(--sub)">일정·할 일은 구글 계정에만 저장되고, 이 앱은 폰 안에 로그인 정보만 잠깐 보관해요. 사진 글자 인식은 폰 안에서 처리해요.</p>
+    <div class="row"><button class="btn grow" id="closeS">닫기</button></div>`);
+  $("closeS").onclick = closeSheet;
+  $("cidS").onclick = () => { clientId = $("cidE").value.trim(); store.set("cid", clientId); gisReady = null; closeSheet(); };
+  $("logout").onclick = () => {
+    if (tok && window.google?.accounts?.oauth2) google.accounts.oauth2.revoke(tok.t, () => {});
+    tok = null; store.del("tok"); store.del("signed"); closeSheet(); showLogin();
+  };
+};
+
+/* ───────── 설치 버튼 ───────── */
+let installEvt = null;
+window.addEventListener("beforeinstallprompt", e => { e.preventDefault(); installEvt = e; $("install").hidden = false; });
+$("doInstall").onclick = async () => { if (!installEvt) return; installEvt.prompt(); await installEvt.userChoice; installEvt = null; $("install").hidden = true; };
+window.addEventListener("appinstalled", () => { $("install").hidden = true; });
+if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("sw.js").catch(() => {});
+
+/* ───────── 시작 ───────── */
+function refreshAll() { evCache = {}; loadUpcoming(); if (view === "cal") loadMonth(); if (view === "tasks") loadTasks(); }
+function loadAll() { refreshAll(); }
+$("refresh").onclick = async () => {
+  $("refresh").classList.add("spin");
+  try { await getToken(!(tok && tok.exp > Date.now())); refreshAll(); } catch { showLogin("다시 로그인해 주세요."); }
+  setTimeout(() => $("refresh").classList.remove("spin"), 700);
+};
+// 다른 앱에서 '공유'로 보낸 글
+const sp = new URLSearchParams(location.search);
+const shared = [sp.get("title"), sp.get("text"), sp.get("url")].filter(Boolean).join("\n");
+if (shared) { $("txt").value = shared; history.replaceState(null, "", location.pathname); }
+
+if (!clientId) showLogin();
+else if (tok && tok.exp > Date.now()) loadAll();
+else if (store.get("signed", false)) {
+  // 예전에 로그인했으면 첫 화면에서 버튼 한 번으로 다시 연결
+  $("upcoming").innerHTML = `<p class="empty">구글 연결이 만료됐어요.</p><button class="btn pri" id="reconn">구글 다시 연결</button>`;
+  $("reconn").onclick = async () => { try { await getToken(true); loadAll(); } catch (e) { showLogin(e.message); } };
+} else showLogin();
+if (shared) setTimeout(() => $("go").click(), 300);
+})();
