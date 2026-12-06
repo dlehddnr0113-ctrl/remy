@@ -1,5 +1,5 @@
 /* 레미 앱 - 오프라인에서도 화면이 열리게 앱 파일만 저장 (구글 데이터는 저장 안 함) */
-const CACHE = "remy-v1.1";
+const CACHE = "remy-v1.2";
 const SHELL = ["./", "./index.html", "./app.js", "./parse.js", "./config.js", "./manifest.webmanifest", "./version.json",
                "./icon-192.png", "./icon-512.png", "./icon-maskable.png"];
 self.addEventListener("install", e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL))); self.skipWaiting(); });

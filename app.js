@@ -316,13 +316,17 @@ $("found").onclick = async e => {
 
 /* ───────── 할 일 ───────── */
 let tasks = [];
-async function loadTasks() {
+let tasksSig = "";
+async function loadTasks(quiet) {
   try {
     const r = await guarded(() => api("GET", `${TASKS}?showCompleted=true&showHidden=false&maxResults=100`));
     tasks = (r.items || []).filter(t => t.title);
     tasks.sort((a, b) => (a.status === "completed") - (b.status === "completed") || (a.due || "9").localeCompare(b.due || "9"));
+    const sigNow = JSON.stringify(tasks.map(t => [t.id, t.title, t.status, t.due, t.notes]));
+    if (sigNow === tasksSig && $("tasks").children.length) return;   // 바뀐 게 없으면 다시 그리지 않음 (깜빡임 방지)
+    tasksSig = sigNow;
     drawTasks();
-  } catch (e) { $("tasks").innerHTML = `<p class="empty">${esc(e.message)}</p>`; }
+  } catch (e) { if (!quiet) $("tasks").innerHTML = `<p class="empty">${esc(e.message)}</p>`; }
 }
 function drawTasks() {
   $("tasks").innerHTML = tasks.length ? tasks.map(t => `
@@ -410,15 +414,16 @@ async function askKonex() {
     let s, ms = String(Date.now());
     try { s = await guarded(sigIds); await guarded(() => api("PATCH", `${TL}/lists/${encodeURIComponent(s.l)}/tasks/${encodeURIComponent(s.t)}`, { notes: `req|${ms}` })); }
     catch (e) { sig = null; store.del("sig"); s = await guarded(sigIds); await guarded(() => api("PATCH", `${TL}/lists/${encodeURIComponent(s.l)}/tasks/${encodeURIComponent(s.t)}`, { notes: `req|${ms}` })); }
-    for (let i = 0; i < 22; i++) {
-      await sleep(4000);
+    loadTasks();
+    for (let i = 0; i < 60; i++) {
+      await sleep(1500);
       const t = await guarded(() => api("GET", `${TL}/lists/${encodeURIComponent(s.l)}/tasks/${encodeURIComponent(s.t)}`));
       const p = String(t.notes || "").split("|");
-      if (p[1] !== ms || p[0] === "req") { if (i === 5) syncBar("PC 레미가 코넥스를 조회하는 중… (최대 1분)"); continue; }
+      if (p[1] !== ms || p[0] === "req") { if (i === 6) syncBar("PC 레미가 코넥스를 조회하는 중… (최대 1분)"); continue; }
       if (p[0] === "done") {
-        const n = +p[2] || 0;
-        syncBar(n ? `코넥스 새 접수 ${n}건을 오늘 할 일에 넣었어요 (${p[3] || ""})` : `코넥스 조회 완료 · 새 접수 없음 (${p[3] || ""})`, "ok");
-        refreshAll(); if (view !== "tasks" && n) loadTasks();
+        const n = +p[2] || 0, rm = +p[4] || 0;
+        syncBar((n ? `코넥스 새 접수 ${n}건을 오늘 할 일에 넣었어요` : `코넥스 조회 완료 · 새 접수 없음`) + (rm ? ` · 완료/삭제 ${rm}건 지움` : "") + ` (${p[3] || ""})`, "ok");
+        loadTasks(); loadUpcoming();
       } else syncBar("PC 레미: " + (p[2] || "조회하지 못했어요"), "err");
       setTimeout(() => syncBar(""), 9000);
       return;
@@ -428,6 +433,18 @@ async function askKonex() {
   } catch (e) { syncBar("조회 요청 실패: " + e.message, "err"); setTimeout(() => syncBar(""), 9000); }
   finally { asking = false; }
 }
+
+/* ───────── 실시간: 앱이 화면에 떠 있으면 할 일을 자주 새로 받아 옴 ─────────
+   PC 레미가 5분마다(또는 요청 때) 넣은 할 일이 폰을 따로 누르지 않아도 바로 보이게 */
+const LIVE_SEC = 15;
+function liveTick() {
+  if (document.hidden || !(tok && tok.exp > Date.now())) return;
+  loadTasks(true);
+}
+setInterval(liveTick, LIVE_SEC * 1000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && tok && tok.exp > Date.now()) { refreshAll(); loadTasks(); askKonex(); }
+});
 
 /* ───────── 버전 ───────── */
 function showVersions(isNew) {
