@@ -1,7 +1,7 @@
 /* 레미(Remy) 앱 (안드로이드 설치형 웹앱) - 구글 캘린더·할 일 직접 연동 */
 (() => {
 const P = window.IJParse;
-const VERSION = "2026.12.06-2";
+let VER = { current: "", history: [] };   // version.json (PC·폰 공통 버전 기록)
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const pad = n => String(n).padStart(2, "0");
@@ -357,10 +357,11 @@ $("gear").onclick = () => {
     <p>구글 연결: ${tok && tok.exp > Date.now() ? "연결됨" : "로그인 필요"}</p>
     <label class="f"><span>웹 클라이언트 ID</span><input type="text" id="cidE" value="${esc(clientId)}" autocomplete="off"></label>
     <div class="row"><button class="btn" id="cidS">ID 저장</button><button class="btn dng" id="logout">로그아웃</button></div>
-    <p style="font-size:14px;color:var(--sub)">레미 앱 버전 ${VERSION}</p>
+    <div class="row"><button class="btn grow" id="verS">레미 v${esc(VER.current)} · 업데이트 기록</button></div>
     <p style="font-size:14px;color:var(--sub)">일정·할 일은 구글 계정에만 저장되고, 이 앱은 폰 안에 로그인 정보만 잠깐 보관해요. 사진 글자 인식은 폰 안에서 처리해요.</p>
     <div class="row"><button class="btn grow" id="closeS">닫기</button></div>`);
   $("closeS").onclick = closeSheet;
+  $("verS").onclick = () => showVersions();
   $("cidS").onclick = () => { clientId = $("cidE").value.trim(); store.set("cid", clientId); gisReady = null; closeSheet(); };
   $("logout").onclick = () => {
     if (tok && window.google?.accounts?.oauth2) google.accounts.oauth2.revoke(tok.t, () => {});
@@ -380,9 +381,71 @@ function refreshAll() { evCache = {}; loadUpcoming(); if (view === "cal") loadMo
 function loadAll() { refreshAll(); }
 $("refresh").onclick = async () => {
   $("refresh").classList.add("spin");
-  try { await getToken(!(tok && tok.exp > Date.now())); refreshAll(); } catch { showLogin("다시 로그인해 주세요."); }
+  try { await getToken(!(tok && tok.exp > Date.now())); refreshAll(); askKonex(); } catch { showLogin("다시 로그인해 주세요."); }
   setTimeout(() => $("refresh").classList.remove("spin"), 700);
 };
+
+/* ───────── 새로고침 → PC 레미에 코넥스 조회 요청 ─────────
+   구글 할 일의 '레미 신호' 목록에 요청을 남기면 PC 레미가 15초 안에 보고 조회한 뒤 결과를 적어 줌 */
+const SIG_LIST = "레미 신호(자동·지우지 마세요)", SIG_TITLE = "코넥스 조회 요청";
+const TL = "https://tasks.googleapis.com/tasks/v1";
+let sig = store.get("sig", null), asking = false;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+function syncBar(msg, kind) { const b = $("sync"); b.hidden = !msg; b.textContent = msg || ""; b.className = "sync" + (kind ? " " + kind : ""); }
+async function sigIds() {
+  if (sig) return sig;
+  const ls = await api("GET", `${TL}/users/@me/lists?maxResults=100`);
+  let l = (ls.items || []).find(x => x.title === SIG_LIST);
+  if (!l) l = await api("POST", `${TL}/users/@me/lists`, { title: SIG_LIST });
+  const ts = await api("GET", `${TL}/lists/${encodeURIComponent(l.id)}/tasks?showCompleted=true&showHidden=true&maxResults=20`);
+  let t = (ts.items || []).find(x => x.title === SIG_TITLE);
+  if (!t) t = await api("POST", `${TL}/lists/${encodeURIComponent(l.id)}/tasks`, { title: SIG_TITLE, notes: "idle" });
+  sig = { l: l.id, t: t.id }; store.set("sig", sig); return sig;
+}
+async function askKonex() {
+  if (asking) return;
+  asking = true;
+  syncBar("PC 레미에 코넥스 조회를 요청했어요…");
+  try {
+    let s, ms = String(Date.now());
+    try { s = await guarded(sigIds); await guarded(() => api("PATCH", `${TL}/lists/${encodeURIComponent(s.l)}/tasks/${encodeURIComponent(s.t)}`, { notes: `req|${ms}` })); }
+    catch (e) { sig = null; store.del("sig"); s = await guarded(sigIds); await guarded(() => api("PATCH", `${TL}/lists/${encodeURIComponent(s.l)}/tasks/${encodeURIComponent(s.t)}`, { notes: `req|${ms}` })); }
+    for (let i = 0; i < 22; i++) {
+      await sleep(4000);
+      const t = await guarded(() => api("GET", `${TL}/lists/${encodeURIComponent(s.l)}/tasks/${encodeURIComponent(s.t)}`));
+      const p = String(t.notes || "").split("|");
+      if (p[1] !== ms || p[0] === "req") { if (i === 5) syncBar("PC 레미가 코넥스를 조회하는 중… (최대 1분)"); continue; }
+      if (p[0] === "done") {
+        const n = +p[2] || 0;
+        syncBar(n ? `코넥스 새 접수 ${n}건을 오늘 할 일에 넣었어요 (${p[3] || ""})` : `코넥스 조회 완료 · 새 접수 없음 (${p[3] || ""})`, "ok");
+        refreshAll(); if (view !== "tasks" && n) loadTasks();
+      } else syncBar("PC 레미: " + (p[2] || "조회하지 못했어요"), "err");
+      setTimeout(() => syncBar(""), 9000);
+      return;
+    }
+    syncBar("PC 레미 응답이 없어요. PC에서 레미가 켜져 있고 코넥스에 로그인돼 있는지 확인해 주세요.", "err");
+    setTimeout(() => syncBar(""), 12000);
+  } catch (e) { syncBar("조회 요청 실패: " + e.message, "err"); setTimeout(() => syncBar(""), 9000); }
+  finally { asking = false; }
+}
+
+/* ───────── 버전 ───────── */
+function showVersions(isNew) {
+  const h = VER.history || [];
+  sheet(`<h3>${isNew ? `레미 v${esc(VER.current)}로 업데이트됐어요 🎉` : `업데이트 기록 · 현재 v${esc(VER.current)}`}</h3>
+    ${(isNew ? h.filter(x => String(x.v) === String(VER.current)) : h).map(x => `
+      <p style="margin:14px 0 4px"><b>v${esc(x.v)}</b> <span style="color:var(--sub);font-size:14px">${esc(x.date || "")}</span></p>
+      <ul style="margin:0;padding-left:20px">${(x.items || []).map(i => `<li>${esc(i)}</li>`).join("")}</ul>`).join("") || "<p>기록이 없어요.</p>"}
+    <div class="row">${isNew ? `<button class="btn" id="allV">전체 기록</button>` : ""}<button class="btn pri grow" id="closeS">확인</button></div>`);
+  $("closeS").onclick = closeSheet;
+  if (isNew) $("allV").onclick = () => showVersions(false);
+}
+fetch("version.json", { cache: "no-store" }).then(r => r.json()).then(v => {
+  VER = v; $("ver").textContent = "v" + v.current; $("ver").hidden = false;
+  const seen = store.get("seenVer", "");
+  if (seen !== v.current) { store.set("seenVer", v.current); if (seen) setTimeout(() => showVersions(true), 600); }
+}).catch(() => {});
+$("ver").onclick = () => showVersions(false);
 // 다른 앱에서 '공유'로 보낸 글
 const sp = new URLSearchParams(location.search);
 const shared = [sp.get("title"), sp.get("text"), sp.get("url")].filter(Boolean).join("\n");
