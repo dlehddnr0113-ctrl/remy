@@ -208,9 +208,10 @@ $("todayBtn").onclick = () => { const d = today(); month = new Date(d.getFullYea
 $("addOnDay").onclick = () => { showFound([{ title: "", date: selDay, end_date: "", start_time: "", end_time: "", location: "", memo: "" }], ""); go("add"); setTimeout(() => $("t0")?.focus(), 50); };
 
 /* ───────── 일정 상세 시트 ───────── */
+let sheetLock = false;   // 사진 올리는 중에는 바깥을 눌러도 창이 닫히지 않게
 function sheet(html) { $("sheet").innerHTML = html; $("over").hidden = false; }
 function closeSheet() { $("over").hidden = true; }
-$("over").onclick = e => { if (e.target === $("over")) closeSheet(); };
+$("over").onclick = e => { if (e.target === $("over") && !sheetLock) closeSheet(); };
 function openEvent(e) {
   const when = e.start?.dateTime ? `${korDay(evDate(e))} ${e.start.dateTime.slice(11, 16)}${e.end?.dateTime ? " ~ " + e.end.dateTime.slice(11, 16) : ""}`
     : `${korDay(evDate(e))}${evEnd(e) > evDate(e) ? " ~ " + korDay(evEnd(e)) : ""} 종일`;
@@ -519,14 +520,26 @@ async function ensureDrive() {
 function shrink(file) {   // 긴 변 1600px · 400KB 안팎 JPEG 로 줄여 올림 (20초 안에 못 줄이면 원본 그대로, PC 가 받을 때 다시 줄임)
   return Promise.race([shrink1(file).catch(() => file), new Promise(ok => setTimeout(() => ok(file), 20000))]).then(b => b || file);
 }
+/* 한 건에 붙일 수 있는 사진 수: 사진 ID(한 장 34자)를 할 일 메모에 적는데 구글 메모 한도가 8192자 → 최대 200장 */
+const PHOTO_MAX = 200, NOTE_MAX = 8192;
+const photoRoom = notes => Math.max(0, Math.min(PHOTO_MAX, Math.floor((NOTE_MAX - 150 - notes.length) / 34)));
 async function shrink1(file) {
   const bmp = await createImageBitmap(file);
   const k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
   const c = document.createElement("canvas"); c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
   const g = c.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height); g.drawImage(bmp, 0, 0, c.width, c.height);
+  if (bmp.close) bmp.close();          // 여러 장일 때 폰 메모리가 쌓이지 않게
   let out = null;
   for (const q of [.75, .65, .55]) { out = await new Promise(ok => c.toBlob(ok, "image/jpeg", q)); if (!out || out.size <= 400 * 1024) break; }
+  c.width = c.height = 0;
   return out && (out.size < file.size || k < 1) ? out : file;
+}
+/* 잠깐 끊기거나 구글이 바쁠 때 다시 시도 (로그인 만료·권한 오류는 바로 알림) */
+async function retry(fn, n = 4) {
+  for (let k = 1; ; k++) {
+    try { return await fn(); }
+    catch (e) { if (e.code === "auth" || e.stop || k >= n) throw e; await sleep(800 * 2 ** (k - 1)); }
+  }
 }
 async function driveFolder() {
   const cached = store.get("dfolder", "");
@@ -545,13 +558,26 @@ async function driveUpload(blob, name) {
   };
   let r = await send();
   if (r.status === 404) { store.del("dfolder"); folder = await driveFolder(); r = await send(); }   // 폴더를 지운 경우
-  if (!r.ok) throw new Error(`사진 올리기 실패 (${r.status})`);
+  if (r.status === 401) { tok = null; store.del("tok"); throw authErr("로그인이 만료됐어요."); }
+  if (!r.ok) {
+    const why = await r.text().catch(() => "");
+    throw Object.assign(new Error(/storageQuota/i.test(why) ? "구글 드라이브 용량이 가득 찼어요." : `사진 올리기 실패 (${r.status})`),
+      { stop: !(r.status === 429 || r.status >= 500 || /rateLimit/i.test(why)) });
+  }
   return (await r.json()).id;
 }
 const phCache = {};
-async function photoUrl(id) {
-  if (!phCache[id]) phCache[id] = fetch(`${DRIVE}/${encodeURIComponent(id)}?alt=media`, { headers: { Authorization: "Bearer " + await getToken(false) } })
-    .then(r => { if (!r.ok) throw new Error(r.status); return r.blob(); }).then(b => URL.createObjectURL(b)).catch(e => { delete phCache[id]; throw e; });
+let phRun = 0; const phWait = [];
+async function phSlot(fn) {             // 사진이 많아도 한 번에 5장씩만 내려받음
+  if (phRun >= 5) await new Promise(ok => phWait.push(ok)); else phRun++;
+  try { return await fn(); } finally { if (phWait.length) phWait.shift()(); else phRun--; }
+}
+function photoUrl(id) {
+  if (!phCache[id]) phCache[id] = phSlot(async () => {
+    const r = await fetch(`${DRIVE}/${encodeURIComponent(id)}?alt=media`, { headers: { Authorization: "Bearer " + await getToken(false) } });
+    if (!r.ok) throw new Error(r.status);
+    return URL.createObjectURL(await r.blob());
+  }).catch(e => { delete phCache[id]; throw e; });
   return phCache[id];
 }
 function fillPhotos(root) {
@@ -561,7 +587,8 @@ function fillPhotos(root) {
 
 function procSheet(t) {
   const { base, proc: old } = parseProc(t.notes);
-  let files = [];
+  let files = [], busy = false;
+  const notesFor = ids => buildProc(base, { when: nowStr(), by: "폰", text: $("pText").value.trim() || (old ? old.text : ""), photos: (old ? old.photos : []).concat(ids), pc: old ? old.pc : 0 });
   sheet(`<h3>처리 완료</h3><p style="margin:0 0 10px"><b>${esc(t.title)}</b></p>
     <label class="f"><span>처리내용</span><textarea class="pt" id="pText" placeholder="예: 전등 안정기 교체 완료, 세대 확인함">${esc(old ? old.text : "")}</textarea></label>
     <div class="row"><button class="btn" id="pPick">🖼️ 사진 선택</button><button class="btn" id="pCam">📷 촬영</button></div>
@@ -570,36 +597,58 @@ function procSheet(t) {
     <p id="pMsg" style="font-size:14px;color:var(--sub);min-height:1em"></p>
     <div class="row"><button class="btn" id="pCancel">취소</button><button class="btn" id="pQuick">그냥 완료</button><button class="btn pri grow" id="pOk">✔ 완료 처리</button></div>`);
   const draw = () => {
-    $("pThumbs").innerHTML = files.map((f, i) => `<div class="x"><img src="${f.url}" alt="처리 사진 ${i + 1}"><button data-rm="${i}" aria-label="빼기">×</button></div>`).join("");
+    $("pThumbs").innerHTML = files.map((f, i) => `<div class="x"><img src="${f.url}" loading="lazy" decoding="async" alt="처리 사진 ${i + 1}"><button data-rm="${i}" aria-label="빼기">×</button></div>`).join("");
+    if (!busy) $("pMsg").textContent = files.length ? `사진 ${files.length}장` : "";
   };
-  const add = e => { for (const f of e.target.files) files.push({ f, url: URL.createObjectURL(f) }); e.target.value = ""; draw(); };
+  const add = e => {
+    const room = photoRoom(notesFor([])), picked = [...e.target.files], ok = picked.slice(0, Math.max(0, room - files.length));
+    for (const f of ok) files.push({ f, url: URL.createObjectURL(f), id: "" });
+    e.target.value = ""; draw();
+    if (ok.length < picked.length) $("pMsg").textContent = `한 건에 ${room}장까지 붙일 수 있어요. ${picked.length - ok.length}장은 빠졌어요.`;
+  };
   $("pFile").onchange = add; $("pCamF").onchange = add;
   $("pPick").onclick = () => $("pFile").click();
   $("pCam").onclick = () => $("pCamF").click();
-  $("pThumbs").onclick = e => { const i = e.target.dataset.rm; if (i !== undefined) { files.splice(+i, 1); draw(); } };
+  $("pThumbs").onclick = e => { const i = e.target.dataset.rm; if (i !== undefined && !busy) { files.splice(+i, 1); draw(); } };
   $("pCancel").onclick = closeSheet;
   $("pQuick").onclick = async () => {
-    try { await guarded(() => api("PATCH", `${TASKS}/${encodeURIComponent(t.id)}`, { status: "completed" })); closeSheet(); loadTasks(); syncBar("완료했어요 🎉", "ok"); setTimeout(() => syncBar(""), 4000); }
+    try { await guarded(() => api("PATCH", `${TASKS}/${encodeURIComponent(t.id)}`, { status: "completed", deleted: false })); closeSheet(); loadTasks(); syncBar("완료했어요 🎉", "ok"); setTimeout(() => syncBar(""), 4000); }
     catch (e) { $("pMsg").textContent = e.message; }
   };
   $("pOk").onclick = async () => {
-    const text = $("pText").value.trim();
-    const btns = ["pOk", "pQuick", "pCancel"].map($);
+    if (busy) return;
+    const btns = ["pOk", "pQuick", "pCancel", "pPick", "pCam"].map($);
+    const room = photoRoom(notesFor([]));
+    if (files.length > room) { $("pMsg").textContent = `처리내용이 길어서 사진은 ${room}장까지 붙일 수 있어요.`; return; }
     try {
+      busy = sheetLock = true; btns.forEach(b => b.disabled = true);
       if (files.length) await ensureDrive();          // 버튼 누른 바로 그때 권한 창 (팝업 차단 방지)
-      btns.forEach(b => b.disabled = true);
-      const ids = [];
-      for (let i = 0; i < files.length; i++) {
-        $("pMsg").textContent = `사진 올리는 중… ${i + 1}/${files.length}`;
-        const blob = await shrink(files[i].f);
-        ids.push(await guarded(() => driveUpload(blob, `${nowStr().replace(/[: ]/g, "")}_${t.title.slice(0, 30)}_${i + 1}.jpg`)));
-      }
+      // 3장씩 같이 올림. 줄이기는 한 장씩(폰 메모리). 올라간 사진은 id 를 기억해 두어, 중간에 끊기면 다시 눌렀을 때 남은 것만 올림
+      const count = () => { $("pMsg").textContent = `사진 올리는 중… ${files.filter(x => x.id).length}/${files.length}`; };
+      const stamp = nowStr().replace(/[: ]/g, "");
+      let next = 0, fail = null, line = Promise.resolve();
+      const worker = async () => {
+        while (!fail && next < files.length) {
+          const i = next++, x = files[i];
+          if (x.id) continue;
+          try {
+            const blob = await (line = line.then(() => shrink(x.f)));
+            x.id = await retry(() => guarded(() => driveUpload(blob, `${stamp}_${t.title.slice(0, 30)}_${i + 1}.jpg`)));
+            count();
+          } catch (e) { fail = fail || e; }
+        }
+      };
+      if (files.length) { count(); await guarded(driveFolder); await Promise.all([worker(), worker(), worker()]); }
+      if (fail) throw new Error(`${fail.message} · ${files.filter(x => x.id).length}/${files.length}장 올렸어요. '완료 처리'를 다시 누르면 나머지만 올려요.`);
+      const ids = files.map(x => x.id);
       $("pMsg").textContent = "저장하는 중…";
-      const notes = buildProc(base, { when: nowStr(), by: "폰", text: text || (old ? old.text : ""), photos: (old ? old.photos : []).concat(ids), pc: old ? old.pc : 0 });
-      await guarded(() => api("PATCH", `${TASKS}/${encodeURIComponent(t.id)}`, { notes, status: "completed" }));
+      // deleted:false → 그 사이 다른 곳에서 지워진 할 일이면 되살려서 저장 (안 그러면 구글이 성공이라고 해도 이력에 안 보임)
+      const saved = await retry(() => guarded(() => api("PATCH", `${TASKS}/${encodeURIComponent(t.id)}`, { notes: notesFor(ids), status: "completed", deleted: false })), 3);
+      if (!saved || saved.deleted || saved.status !== "completed") throw new Error("처리 기록이 저장되지 않았어요. 다시 눌러 주세요.");
+      sheetLock = false; files.forEach(x => URL.revokeObjectURL(x.url));
       closeSheet(); loadTasks();
       syncBar(`처리 완료 · 처리내용${ids.length ? `과 사진 ${ids.length}장` : ""} 저장 (PC 레미에도 1분 안에 저장돼요)`, "ok"); setTimeout(() => syncBar(""), 7000);
-    } catch (e) { $("pMsg").textContent = e.message; btns.forEach(b => b.disabled = false); }
+    } catch (e) { busy = sheetLock = false; if ($("pMsg")) $("pMsg").textContent = e.message; btns.forEach(b => b.disabled = false); }
   };
 }
 
@@ -620,11 +669,11 @@ async function loadHist() {
   try {
     let items = [], pt = "";
     for (let k = 0; k < 8; k++) {
-      const r = await guarded(() => api("GET", `${TASKS}?showCompleted=true&showHidden=true&completedMin=${encodeURIComponent(min.toISOString())}&maxResults=100${pt ? `&pageToken=${encodeURIComponent(pt)}` : ""}`));
+      const r = await guarded(() => api("GET", `${TASKS}?showCompleted=true&showHidden=true&showDeleted=true&completedMin=${encodeURIComponent(min.toISOString())}&maxResults=100${pt ? `&pageToken=${encodeURIComponent(pt)}` : ""}`));
       items = items.concat(r.items || []);
       if (!(pt = r.nextPageToken)) break;
     }
-    hist = items.filter(t => t.status === "completed" && t.title).sort((a, b) => (b.completed || "").localeCompare(a.completed || ""));
+    hist = items.filter(t => t.status === "completed" && t.title && (!t.deleted || (t.notes || "").includes(PROC))).sort((a, b) => (b.completed || "").localeCompare(a.completed || ""));
     drawHist();
   } catch (e) { $("hist").innerHTML = `<p class="empty">${esc(e.message)}</p>`; }
 }
@@ -640,7 +689,7 @@ function drawHist() {
     h += `<div class="hi" data-hid="${esc(t.id)}"><div class="tt">${esc(t.title)}</div>
       <div class="mt">${esc(w.slice(11))}${p && p.by ? ` · ${esc(p.by)}` : ""}${n ? ` · 사진 ${n}장` : ""}</div>
       ${p && p.text ? `<div class="pt">${esc(p.text)}</div>` : ""}
-      ${p && p.photos.length && hasDrive() ? `<div class="thumbs">${p.photos.slice(0, 4).map(id => `<img data-ph="${esc(id)}" alt="처리 사진">`).join("")}</div>` : ""}</div>`;
+      ${p && p.photos.length && hasDrive() ? `<div class="thumbs">${p.photos.slice(0, 4).map(id => `<img data-ph="${esc(id)}" alt="처리 사진">`).join("")}${p.photos.length > 4 ? `<span class="ph">+${p.photos.length - 4}장</span>` : ""}</div>` : ""}</div>`;
   }
   $("hist").innerHTML = h || `<p class="empty">${q ? "찾는 이력이 없어요." : "이 기간에 완료한 일이 없어요."}</p>`;
   fillPhotos($("hist"));
@@ -662,7 +711,7 @@ $("hist").onclick = e => {
   $("closeS").onclick = closeSheet;
   if ($("hDrive")) $("hDrive").onclick = async () => { try { await ensureDrive(); closeSheet(); drawHist(); el.click(); } catch (er) { toast(er.message, true); } };
   $("hUndo").onclick = async () => {
-    try { await guarded(() => api("PATCH", `${TASKS}/${encodeURIComponent(t.id)}`, { status: "needsAction", completed: null })); closeSheet(); loadHist(); }
+    try { await guarded(() => api("PATCH", `${TASKS}/${encodeURIComponent(t.id)}`, { status: "needsAction", completed: null, deleted: false })); closeSheet(); loadHist(); }
     catch (er) { toast(er.message, true); }
   };
 };
