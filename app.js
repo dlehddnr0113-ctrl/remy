@@ -47,12 +47,49 @@ function gis() {
   });
   return gisReady;
 }
-async function getToken(interactive) {
-  if (tok && tok.exp > Date.now()) return tok.t;
-  if (!interactive) throw Object.assign(new Error("로그인 필요"), { code: "auth" });
-  await gis();
-  return new Promise((ok, no) => { pending = { ok, no }; tokenClient.requestAccessToken({ prompt: store.get("signed", false) ? "" : "consent" }); });
+const valid = (ms = 0) => !!(tok && tok.exp > Date.now() + ms);
+const authErr = m => Object.assign(new Error(m), { code: "auth" });
+/* 로그인 유지: 구글 출입증은 1시간짜리. 폰 브라우저는 '손가락으로 누른 순간'에만 구글 창을 열 수 있어서,
+   끝나기 전후에 화면을 누르면 그때 조용히 새로 받음(계정 선택·동의 없이 창이 스스로 닫힘). 동시에 여러 번 열지 않게 하나로 묶음 */
+let renewing = null, renewFail = 0;
+function renew() {
+  if (renewing) return renewing;
+  const run = (async () => {
+    await gis();
+    return new Promise((ok, no) => {
+      const me = { ok, no }; pending = me;
+      setTimeout(() => { if (pending === me) { pending = null; no(new Error("구글 응답이 없어요.")); } }, 90000);
+      const o = { prompt: store.get("signed", false) ? "" : "consent", scope: CFG.scopes }, mail = store.get("mail", "");
+      if (mail) o.login_hint = mail;
+      try { tokenClient.requestAccessToken(o); } catch (e) { pending = null; no(e); }
+    });
+  })();
+  renewing = run.then(t => { renewing = null; renewFail = 0; tapBar(false); return t; },
+                      e => { renewing = null; renewFail = Date.now(); throw e; });
+  return renewing;
 }
+async function getToken(interactive) {
+  if (valid()) return tok.t;
+  if (!interactive) throw authErr("로그인 필요");
+  if (renewing) return renewing;
+  if (store.get("signed", false) && navigator.userActivation && !navigator.userActivation.isActive) { tapBar(true); throw authErr("화면을 한 번 누르면 구글에 다시 이어져요."); }
+  return renew();
+}
+function tapBar(on) {
+  const b = $("sync");
+  if (on) { b.hidden = false; b.className = "sync tap"; b.textContent = "여기를 누르면 구글에 바로 이어져요"; }
+  else if (b.classList.contains("tap")) { b.hidden = true; b.className = "sync"; b.textContent = ""; }
+}
+function lostAuth(msg) { if (store.get("signed", false)) tapBar(true); else showLogin(msg); }
+document.addEventListener("click", e => {
+  if (!store.get("signed", false) || !clientId || renewing || valid(15 * 60000)) return;
+  const bar = e.target.closest("#sync");
+  if (!bar) {   // 입력 중이거나 사진 고르는 중에는 끼어들지 않음, 방금 실패했으면 1분 쉼
+    if (e.target.closest("input,textarea,select,label,#over,#login,#gear,#go,#doInstall") || Date.now() - renewFail < 60000) return;
+  }
+  const was = valid();
+  renew().then(() => { if (!was) loadAll(); }).catch(() => { if (!valid()) tapBar(true); });
+}, true);
 async function api(method, url, body, retry = true) {
   const t = await getToken(false);
   const r = await fetch(url, { method, headers: { Authorization: "Bearer " + t, ...(body ? { "Content-Type": "application/json" } : {}) }, body: body ? JSON.stringify(body) : undefined });
@@ -85,7 +122,7 @@ async function guarded(fn) {
   try { return await fn(); }
   catch (e) {
     if (e.code === "auth") {
-      try { await getToken(true); return await fn(); } catch (e2) { showLogin("다시 로그인해 주세요."); throw e2; }
+      try { await getToken(true); return await fn(); } catch (e2) { lostAuth("다시 로그인해 주세요."); throw e2; }
     }
     throw e;
   }
@@ -110,6 +147,7 @@ const evColor = e => GC[e.colorId] || (isDuty(e) ? "var(--tom)" : "var(--sky)");
 async function listEvents(from, to) {
   const q = new URLSearchParams({ timeMin: `${from}T00:00:00${off()}`, timeMax: `${to}T23:59:59${off()}`, singleEvents: "true", orderBy: "startTime", maxResults: "250" });
   const r = await guarded(() => api("GET", `${CAL}?${q}`));
+  if (/^\S+@\S+$/.test(r.summary || "")) store.set("mail", r.summary);   // 다음 갱신 때 계정 고르기 화면을 건너뛰게
   return (r.items || []).filter(e => e.status !== "cancelled");
 }
 let evCache = {};   // id -> event
@@ -357,7 +395,7 @@ $("tasks").onclick = async e => {
 /* ───────── 설정 ───────── */
 $("gear").onclick = () => {
   sheet(`<h3>설정</h3>
-    <p>구글 연결: ${tok && tok.exp > Date.now() ? "연결됨" : "로그인 필요"}</p>
+    <p>구글 연결: ${tok && tok.exp > Date.now() ? "연결됨" : "화면을 누르면 자동으로 이어짐"}</p>
     <label class="f"><span>웹 클라이언트 ID</span><input type="text" id="cidE" value="${esc(clientId)}" autocomplete="off"></label>
     <div class="row"><button class="btn" id="cidS">ID 저장</button><button class="btn dng" id="logout">로그아웃</button></div>
     <div class="row"><button class="btn grow" id="verS">레미 v${esc(VER.current)} · 업데이트 기록</button></div>
@@ -368,7 +406,7 @@ $("gear").onclick = () => {
   $("cidS").onclick = () => { clientId = $("cidE").value.trim(); store.set("cid", clientId); gisReady = null; closeSheet(); };
   $("logout").onclick = () => {
     if (tok && window.google?.accounts?.oauth2) google.accounts.oauth2.revoke(tok.t, () => {});
-    tok = null; store.del("tok"); store.del("signed"); closeSheet(); showLogin();
+    tok = null; store.del("tok"); store.del("signed"); store.del("mail"); closeSheet(); showLogin();
   };
 };
 
@@ -384,7 +422,7 @@ function refreshAll() { evCache = {}; loadUpcoming(); if (view === "cal") loadMo
 function loadAll() { refreshAll(); }
 $("refresh").onclick = async () => {
   $("refresh").classList.add("spin");
-  try { await getToken(!(tok && tok.exp > Date.now())); refreshAll(); askKonex(); } catch { showLogin("다시 로그인해 주세요."); }
+  try { await getToken(!(tok && tok.exp > Date.now())); refreshAll(); askKonex(); } catch { lostAuth("다시 로그인해 주세요."); }
   setTimeout(() => $("refresh").classList.remove("spin"), 700);
 };
 
@@ -437,12 +475,16 @@ async function askKonex(all) {
    PC 레미가 5분마다(또는 요청 때) 넣은 할 일이 폰을 따로 누르지 않아도 바로 보이게 */
 const LIVE_SEC = 15;
 function liveTick() {
-  if (document.hidden || !(tok && tok.exp > Date.now()) || sub === "h") return;
+  if (document.hidden) return;
+  if (!valid()) { if (store.get("signed", false) && !renewing) tapBar(true); return; }
+  if (sub === "h") return;
   loadTasks(true);
 }
 setInterval(liveTick, LIVE_SEC * 1000);
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && tok && tok.exp > Date.now()) { refreshAll(); loadTasks(); askKonex(); }
+  if (document.hidden || renewing) return;
+  if (valid()) { refreshAll(); loadTasks(); askKonex(); }
+  else if (store.get("signed", false)) tapBar(true);
 });
 
 /* ───────── 처리 기록 (처리내용·사진) ─────────
@@ -471,19 +513,20 @@ const nowStr = () => { const d = new Date(); return `${ymd(d)} ${pad(d.getHours(
 const hasDrive = () => !!(tok && tok.exp > Date.now() && /drive\.file/.test(tok.sc || ""));
 async function ensureDrive() {
   if (hasDrive()) return;
-  await gis();
-  await new Promise((ok, no) => { pending = { ok, no }; tokenClient.requestAccessToken({ prompt: "", scope: CFG.scopes }); });
+  await renew();
   if (!hasDrive()) throw new Error("사진을 올리려면 구글 드라이브 권한을 허용해 주세요.");
 }
-function shrink(file) {   // 큰 사진은 1600px JPEG 로 줄여 올림 (8초 안에 못 줄이면 원본 그대로)
-  return Promise.race([shrink1(file).catch(() => file), new Promise(ok => setTimeout(() => ok(file), 8000))]).then(b => b || file);
+function shrink(file) {   // 긴 변 1600px · 400KB 안팎 JPEG 로 줄여 올림 (20초 안에 못 줄이면 원본 그대로, PC 가 받을 때 다시 줄임)
+  return Promise.race([shrink1(file).catch(() => file), new Promise(ok => setTimeout(() => ok(file), 20000))]).then(b => b || file);
 }
 async function shrink1(file) {
   const bmp = await createImageBitmap(file);
   const k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
   const c = document.createElement("canvas"); c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
-  c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
-  return new Promise(ok => c.toBlob(ok, "image/jpeg", 0.85));
+  const g = c.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height); g.drawImage(bmp, 0, 0, c.width, c.height);
+  let out = null;
+  for (const q of [.75, .65, .55]) { out = await new Promise(ok => c.toBlob(ok, "image/jpeg", q)); if (!out || out.size <= 400 * 1024) break; }
+  return out && (out.size < file.size || k < 1) ? out : file;
 }
 async function driveFolder() {
   const cached = store.get("dfolder", "");
@@ -650,8 +693,9 @@ if (!clientId) showLogin();
 else if (tok && tok.exp > Date.now()) loadAll();
 else if (store.get("signed", false)) {
   // 예전에 로그인했으면 첫 화면에서 버튼 한 번으로 다시 연결
-  $("upcoming").innerHTML = `<p class="empty">구글 연결이 만료됐어요.</p><button class="btn pri" id="reconn">구글 다시 연결</button>`;
-  $("reconn").onclick = async () => { try { await getToken(true); loadAll(); } catch (e) { showLogin(e.message); } };
+  $("upcoming").innerHTML = `<p class="empty">화면을 한 번 누르면 일정을 불러와요.</p>`;
+  tapBar(true);
 } else showLogin();
 if (shared) setTimeout(() => $("go").click(), 300);
+if (clientId && store.get("signed", false)) gis().catch(() => { gisReady = null; });   // 누르는 순간 바로 열 수 있게 미리 준비
 })();
